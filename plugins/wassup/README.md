@@ -65,6 +65,10 @@ small, readable scripts; nothing is minified or downloaded:
 
 None reads credentials or environment secrets; apart from `despertar.mjs` finding a session in your own conversation files, none reads files outside the chosen folder. See also [PRIVACY.md](https://github.com/LV-webstudio/wassup/blob/main/PRIVACY.md).
 
+### Wassup Timing (optional, off by default)
+A live view of the sessions (state, kind of activity, subagents, who writes to whom). It only reports and needs only `node`. Nothing is installed until you run it yourself, and `--root` (an absolute path to the shared folder) is required:
+`node <skill>/timing/instalar-hooks.mjs --root <shared> --sesion <name> --maquina <machine> --proyecto <project path>` (backs up the previous config; `--quitar` removes only its own entries). The hook writes only a whitelist of fields (no texts, paths, URLs or commands) to `<shared>/timing/`. Formats: `timing/formats/HEARTBEAT.md` and `EVENTS.md`.
+
 ## What it is not
 It is a working convention, not new technology. If you need file locks, a searchable message server or
 automatic orchestration, look at MCP-based agent mail servers or orchestration tools; Wassup is the

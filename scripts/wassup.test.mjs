@@ -180,6 +180,13 @@ test('los plugins llevan copias idénticas del script y del hook, y la misma ver
       assert.ok(read(...skill, 'scripts', f).equals(read('scripts', f)), `${dir}: ${f}`);
     for (const f of ['a-claves-sendmessage.mjs', 'b-hora-sendmessage.mjs', 'c-acuse-recibido.mjs', 'd-ordenes-firma.mjs', 'comun.mjs'])
       assert.ok(read(...skill, 'scripts', 'hooks', f).equals(read('scripts', 'hooks', f)), `${dir}: hooks/${f}`);
+    for (const f of ['latido-hook.mjs', 'latido.mjs', 'instalar-hooks.mjs'])
+      assert.ok(read(...skill, 'timing', f).equals(read('timing', f)), `${dir}: timing/${f}`);
+    const formatos = dir.endsWith('-es') ? ['formatos', ['LATIDO.md', 'EVENTOS.md']] : ['formats', ['HEARTBEAT.md', 'EVENTS.md']];
+    for (const f of formatos[1])
+      assert.ok(read(...skill, 'timing', formatos[0], f).equals(read('timing', formatos[0], f)), `${dir}: timing/${formatos[0]}/${f}`);
+    for (const f of fs.readdirSync(path.join(repo, 'timing', 'ui')).filter((n) => fs.statSync(path.join(repo, 'timing', 'ui', n)).isFile()))
+      assert.ok(read(...skill, 'timing', 'ui', f).equals(read('timing', 'ui', f)), `${dir}: timing/ui/${f}`);
     for (const f of ['notify-windows.ps1', 'instalar-cuota.sh', 'instalar-cuota.ps1'])
       assert.ok(read(...skill, 'hooks', f).equals(read('hooks', f)), `${dir}: hook ${f}`);
     const manifest = JSON.parse(read(dir, '.claude-plugin', 'plugin.json'));

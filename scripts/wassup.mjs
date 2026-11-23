@@ -31,7 +31,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const TEXT = {
@@ -75,7 +75,7 @@ const TEXT = {
 const ALL = new Set(['all', 'todas', 'todos', '*']);
 const NOTHING = /^\s*(?:nada|ninguna?|nothing|none|n\/a|—|-)(?=[\s.,;:]|$)/i;
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export const VERSION = '0.13.0';
+export const VERSION = '0.18.0';
 
 /**
  * Error para quien usa wassup: en español y en inglés. `message` va en inglés (lo que miran las pruebas);
@@ -93,10 +93,40 @@ export class WassupError extends Error {
 }
 
 /**
- * Idioma de los errores: el del wassup.json de --root si lo hay; si no, WASSUP_LANG; si no, el del
+ * 0.17.1: la carpeta compartida, cuando falta --root. Por orden: WASSUP_ROOT; si no, subiendo desde la carpeta
+ * actual hasta una que tenga wassup.json; si no, con --relevos, la ÚNICA carpeta hermana de RELEVOS que tenga wassup.json
+ * (p. ej. WASSUP-LV junto a RELEVOS). Si hay dos o más hermanas con wassup.json, no se adivina. Devuelve { root, de }.
+ */
+export function deducirRoot({ a = {}, env = process.env, cwd = process.cwd() } = {}) {
+  if (a.root && a.root !== true) return { root: path.resolve(String(a.root)), de: '--root' };
+  if (env.WASSUP_ROOT) return { root: path.resolve(env.WASSUP_ROOT), de: 'WASSUP_ROOT' };
+  for (let d = path.resolve(cwd); ; d = path.dirname(d)) {
+    if (fs.existsSync(path.join(d, 'wassup.json'))) return { root: d, de: 'carpeta' };
+    if (path.dirname(d) === d) break;
+  }
+  if (a.relevos && a.relevos !== true) {
+    const padre = path.dirname(path.resolve(String(a.relevos)));
+    let hermanas = [];
+    try {
+      hermanas = fs
+        .readdirSync(padre, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && fs.existsSync(path.join(padre, e.name, 'wassup.json')))
+        .map((e) => path.join(padre, e.name));
+    } catch {
+      /* RELEVOS sin padre legible */
+    }
+    if (hermanas.length === 1) return { root: hermanas[0], de: '--relevos' };
+  }
+  return { root: null, de: null };
+}
+
+/**
+ * Idioma de los errores: --lang es|en si se da; si no, el del wassup.json de --root si lo hay; si no, WASSUP_LANG; si no, el del
  * sistema (es si empieza por «es»); en otro caso, inglés.
  */
 export function idiomaDeSalida(argv, env = process.env) {
+  const iL = argv.indexOf('--lang');
+  if (iL >= 0 && (argv[iL + 1] === 'es' || argv[iL + 1] === 'en')) return argv[iL + 1]; // lo pedido a mano gana
   const i = argv.indexOf('--root');
   const root = i >= 0 ? argv[i + 1] : null;
   if (root) {
@@ -114,10 +144,34 @@ export function idiomaDeSalida(argv, env = process.env) {
 
 // ---------- files ----------
 /** Write the whole file at once (temp file + rename): nobody ever reads half a message. */
-function writeAtomic(file, text) {
-  const tmp = `${file}.${process.pid}.tmp`;
+/**
+ * Escritura atómica (punto 7 de la mantenedora de las pruebas, senado 19-10): se escribe a un .tmp ÚNICO y se renombra, para que nadie lea
+ * un fichero a medias por una carpeta compartida (SMB). Si el renombrado falla porque el destino está abierto
+ * (Windows) o la red tarda (EPERM, EBUSY, EACCES), se reintenta 5 veces; si no, se borra el .tmp y se avisa.
+ */
+export function writeAtomic(file, text) {
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, text, 'utf8');
-  fs.renameSync(tmp, file);
+  for (let intento = 0; ; intento++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      if (intento < 5 && ['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) {
+        const hasta = Date.now() + 40 * (intento + 1);
+        while (Date.now() < hasta) {
+          /* espera corta */
+        }
+        continue;
+      }
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* ya no está */
+      }
+      throw e;
+    }
+  }
 }
 const read = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
 
@@ -794,14 +848,30 @@ function mensajeDeLinea(text) {
   return (linea) => heads.filter((h) => h.linea <= linea).pop()?.n ?? 0;
 }
 
-export function send({ root, from, to, subject, body, expect, commit, now, re, campoCuerpo = '--body', comprobarPrueba = false }) {
+export function send({ root, from, to, subject, body, expect, commit, now, re, campoCuerpo = '--body', comprobarPrueba = false, noRelaja = false, qa, qaSha }) {
   const cfg = loadConfig(root);
   const t = cfg.t;
   if (!cfg.sessions.includes(from)) throw new WassupError(`--from: «${from}» no es una sesión (ejecuta «init»).`, `--from: «${from}» is not a session (run «init»).`);
   if (!subject?.trim()) throw new WassupError('Falta --subject.', '--subject is required.');
   if (!body?.trim()) throw new WassupError('Falta --body o --body-file.', '--body or --body-file is required.');
+  // 0.16 (W-E1·W-04): una orden de QA lleva su paquete; con --qa se comprueba que está y que el sha256 es ese.
+  if (qa) body = `${String(body).trimEnd()}\n\n${lineaPaquete(qa, qaSha)}`;
+  const avisoQa = comprobarPrueba && !qa && pareceOrdenQa(`${subject}\n${body}`);
+  const avisoAutorizacion = comprobarPrueba && autorizacionDeOidas(`${subject}\n${body}`);
   // M51: un secreto bloquea el envío entero; un DNI/NIE o un IBAN válido solo avisa.
   const avisos = comprobarSalida({ '--subject': subject, [campoCuerpo]: body, '--expect': expect ?? '' });
+  // F6 (senado 19-10): relajar una norma exige la frase de la persona responsable, citada y fechada.
+  let avisoNorma = false;
+  if (comprobarPrueba) {
+    const cn = comprobarNorma(`${subject}\n${body}`);
+    // Un falso positivo («quitar el tope de la regla vieja» del código) se confirma con --no-relaja: pasa con aviso.
+    if (!cn.ok && !noRelaja)
+      throw new WassupError(
+        `Bloqueado (F6): ${cn.motivo} Si no es una norma de trabajo sino otra cosa (código, una regla de un fichero…), repite con --no-relaja.`,
+        'Blocked (F6): the message relaxes a rule and does not carry the quoted, dated phrase of the person in charge («Frase: «…» (YYYY-MM-DD, window …)»). Rules are not changed by messages between sessions. If it is not a working rule but something else (code, a rule in a file…), repeat with --no-relaja.',
+      );
+    if (!cn.ok) avisoNorma = true;
+  }
   // M67: lo que escribe una sesión (no los avisos automáticos de Wassup) y dice «hecho» lleva «Prueba:».
   let avisoPrueba = null;
   const modoPrueba = PRUEBA_MODOS.includes(cfg.prueba) ? cfg.prueba : 'aviso';
@@ -872,7 +942,7 @@ export function send({ root, from, to, subject, body, expect, commit, now, re, c
   }
   // 0.12 (A6): la línea de versión, al día con cada envío.
   writeAtomic(file, conVersion(base).replace(/\s*$/, '\n') + msg);
-  return { n, file, subject: subject.trim(), reSubjects, avisos, avisoPrueba, versiones: versionesParaAvisar(root, from, now ?? new Date()), decision: esDecision(subject) };
+  return { n, file, subject: subject.trim(), reSubjects, avisos, avisoPrueba, avisoNorma, avisoQa, avisoAutorizacion, versiones: versionesParaAvisar(root, from, now ?? new Date()), decision: esDecision(subject) };
 }
 
 /** Unread messages addressed to «me» (or to all), per sender, after my «Read up to». */
@@ -2045,7 +2115,8 @@ function args(argv) {
     if (a.startsWith('--')) {
       const k = a.slice(2);
       const v = argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true;
-      out[k] = v;
+      // 0.15: --condicion se puede repetir (dictamen).
+      out[k] = k === 'condicion' && out[k] !== undefined ? [out[k]].flat().concat(v) : v;
     } else out._.push(a);
   }
   return out;
@@ -2095,6 +2166,9 @@ const HELP = `wassup.mjs — mailbox helper for Wassup (one writer per file)
   send «decision: …» as subject marks a decision of the person in charge (literal quote): unread highlights it.
   AVISOS.md in the shared folder (written by the coordinator, one «- » line each): health shows the new ones.
   The mailbox carries «Wassup: <version>»: send, health and status warn when versions are mixed in the folder.
+  cuota    --root <shared> --puerta <limit %> [--nube] [--max-min 30] [--json]   0.18: common quota gate for crons, watchers and
+           jobs · exit 0 go · 3 stop (weekly ≥ limit, 5 h ≥ 99 %, data missing or older than --max-min; --nube: also RED/BLACK)
+           reads cuota.json from the shared folder, or the path in wassup.json «cuota.fichero» (relative to the shared folder)
   --version
 «Read from X up to: #N» means «reviewed up to #N», including messages that were not addressed to you.
 send --re 4,6 marks the message as the answer to #4 and #6 of the recipient (stops their reminders), checks that they
@@ -2141,15 +2215,1416 @@ function imprimirAvisos(avisos, es) {
     );
 }
 
+// ===================== 0.15 · piezas de equipo del senado del 19-10-2026 =====================
+//
+// Cada pieza escribe SOLO su fichero en la carpeta compartida (la regla de oro de Wassup) y, si dos sesiones
+// pueden escribir el mismo, lo hace con un cerrojo de directorio (mkdir es atómico) y escritura atómica.
+//
+//   codigo      L1   siguiente código de mensaje [P-0001] por prefijo, con el contador en la carpeta compartida
+//   alias       F4·L3 nombre vigente de cada sesión, su ref y si está viva o relevada; relevo de una ventana
+//   relevo      L2   orden de los turnos y cierre de la ventana vieja (solo con permiso explícito en la config)
+//   recordatorio P1  recordatorios con hora que sobreviven al relevo
+//   frase       P2   frases de autorización de la persona responsable, por ventana; caducan al relevar la ventana
+//   entrega     C2·P5 aviso de entrega con el diff (base..nuevo, ficheros, tests) y las cifras comprobadas o no
+//   bundle      C1·E6 crear (local, verificar, sha256, copiar) e importar (copia local, sha, refs/qa/<rama>)
+//   vigente     F1   VIGENTE.md: qué bundle vale de cada rama, con su hash, sha256 y quién lo dijo
+//   cola        F2   cola de encargos con fecha; lo que pasa de 48 h sin tocar queda VIEJO
+//   reserva     F3   reserva de recursos compartidos (puertos, emulador, GPU) con dueño y caducidad
+//   pausa       C6   cambio de prioridad limpio: deja escrito qué queda a medias (HEAD y cambios) antes de cambiar
+//   dictamen    E1   DICTAMEN-<hash>.json y la puerta de despliegue: sin APTO o con condiciones abiertas, no
+//   vigia       E2   corta y marca INVÁLIDA una pasada de e2e cuando el emulador o el servidor caen en ráfaga
+//   normas      F6   un cambio de norma solo con la frase de la persona responsable, citada y fechada (lo usa send)
+//   acuse       F5   acuse automático; el escrito, solo cuando cambia el encargo (lo usan unread y la skill)
+
+export class EquipoError extends Error {
+  constructor(es, en = es, code = 1) {
+    super(es);
+    this.es = es;
+    this.en = en;
+    this.code = code;
+  }
+}
+
+// ---------- utilidades ----------
+
+const leerJson = (f, def) => {
+  try {
+    return JSON.parse(fs.readFileSync(f, 'utf8'));
+  } catch {
+    return def;
+  }
+};
+function escribirAtomico(f, texto) {
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  writeAtomic(f, texto);
+}
+const escribirJson = (f, v) => escribirAtomico(f, `${JSON.stringify(v, null, 2)}\n`);
+
+/** Cerrojo de directorio: mkdir es atómico también en carpetas compartidas. Caduca a los 30 s por si muere. */
+function conCerrojo(f, fn, { esperaMs = 5000, caducaMs = 30000 } = {}) {
+  const dir = `${f}.cerrojo`;
+  const fin = Date.now() + esperaMs;
+  for (;;) {
+    try {
+      fs.mkdirSync(dir);
+      break;
+    } catch {
+      try {
+        if (Date.now() - fs.statSync(dir).mtimeMs > caducaMs) fs.rmdirSync(dir);
+      } catch {
+        /* lo ha soltado otro */
+      }
+      if (Date.now() > fin) throw new EquipoError(`Otra sesión está escribiendo ${path.basename(f)}: prueba de nuevo.`, `Another session is writing ${path.basename(f)}: try again.`);
+      const t = Date.now() + 25;
+      while (Date.now() < t) {
+        /* espera corta sin dormir el proceso */
+      }
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.rmdirSync(dir);
+    } catch {
+      /* ya no está */
+    }
+  }
+}
+
+const ahoraIso = (d = new Date()) => d.toISOString();
+const sha256 = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const nombreValido = (s, que) => {
+  const v = String(s ?? '').trim();
+  if (!/^[\p{L}\p{N}][\p{L}\p{N}._-]{0,63}$/u.test(v)) throw new EquipoError(`${que} no válido: «${v}».`, `Invalid ${que}: «${v}».`);
+  return v;
+};
+const git = (repo, ...a) => execFileSync('git', ['-C', repo, '-c', 'core.packedGitWindowSize=32k', '-c', 'core.packedGitLimit=1m', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+
+// ---------- L1 · códigos de mensaje ----------
+
+const ficheroCodigos = (root) => path.join(root, 'codigos.json');
+
+/** Siguiente código del prefijo (L, P, C…): «[L-0001]». El contador vive en la carpeta compartida. */
+export function siguienteCodigo({ root, prefijo }) {
+  const p = String(prefijo ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{1,4}$/.test(p)) throw new EquipoError('El prefijo son de 1 a 4 letras (L, P, C…).', 'The prefix is 1 to 4 letters (L, P, C…).');
+  const f = ficheroCodigos(root);
+  return conCerrojo(f, () => {
+    const c = leerJson(f, {});
+    const n = (Number(c[p]) || 0) + 1;
+    c[p] = n;
+    escribirJson(f, c);
+    return { prefijo: p, n, codigo: `[${p}-${String(n).padStart(4, '0')}]` };
+  });
+}
+
+/** Plantilla de mensaje con el código y la línea de acuse. */
+export function plantillaMensaje({ codigo, asunto, cuerpo, acuse = true }) {
+  return [`${codigo} ${asunto}`.trim(), '', cuerpo ?? '', ...(acuse ? ['', 'Acuse de una línea, por favor (o «sin acuse» si no hace falta).'] : [])].join('\n');
+}
+
+// ---------- F4 · L3 · alias de sesión ----------
+
+const ficheroAlias = (root) => path.join(root, 'alias.json');
+export const leerAlias = (root) => leerJson(ficheroAlias(root), { sesiones: {} });
+
+/** Da de alta o actualiza el nombre vigente de una sesión: su ref, máquina y estado. */
+export function ponerAlias({ root, nombre, ref, maquina, estado = 'viva', otros = [], now = new Date() }) {
+  const n = nombreValido(nombre, 'nombre');
+  if (!['viva', 'relevada'].includes(estado)) throw new EquipoError('Estado: viva o relevada.', 'State: viva or relevada.');
+  const f = ficheroAlias(root);
+  return conCerrojo(f, () => {
+    const a = leerAlias(root);
+    const antes = a.sesiones[n];
+    a.sesiones[n] = { ref: String(ref ?? antes?.ref ?? ''), maquina: maquina ?? antes?.maquina ?? null, estado, otros: [...new Set([...(antes?.otros ?? []), ...otros])], desde: ahoraIso(now), anteriores: antes && antes.ref !== String(ref ?? antes.ref) ? [...(antes.anteriores ?? []), { ref: antes.ref, hasta: ahoraIso(now) }] : (antes?.anteriores ?? []) };
+    escribirJson(f, a);
+    return a.sesiones[n];
+  });
+}
+
+/** L3: la ventana nueva del mismo nombre toma el relevo; la ref vieja queda en «anteriores». */
+export function relevar({ root, nombre, refNueva, maquina, now = new Date() }) {
+  if (!refNueva) throw new EquipoError('Falta --ref-nueva.', '--ref-nueva is required.');
+  return ponerAlias({ root, nombre, ref: refNueva, maquina, estado: 'viva', now });
+}
+
+/** A quién se manda de verdad: el nombre vigente (también por un alias o una ref antigua). */
+export function resolverAlias(root, quien) {
+  const { sesiones } = leerAlias(root);
+  const q = String(quien ?? '').trim();
+  for (const [n, s] of Object.entries(sesiones)) {
+    if (n === q || (s.otros ?? []).includes(q) || s.ref === q || (s.anteriores ?? []).some((x) => x.ref === q)) return { nombre: n, ...s };
+  }
+  return null;
+}
+
+// ---------- L2 · relevo por turnos ----------
+
+/** Orden de los turnos: el de la config (relevo.orden) o el de alta de las sesiones. */
+export function planRelevo({ root, config = {} }) {
+  const { sesiones } = leerAlias(root);
+  const orden = Array.isArray(config.relevo?.orden) && config.relevo.orden.length ? config.relevo.orden : Object.keys(sesiones);
+  return orden.map((n, i) => ({ turno: i + 1, nombre: n, lanzador: config.relevo?.lanzadores?.[n] ?? null, estado: sesiones[n]?.estado ?? 'sin alta' }));
+}
+
+/**
+ * 0.16 · UN SOLO umbral de relevo para todo el equipo: `relevo.umbralContexto` en wassup.json (tokens de
+ * contexto a partir de los que una sesión guarda la memoria y se releva). Lo fija la coordinadora; ninguna
+ * sesión usa una cifra escrita en otro sitio. Sin valor válido (entero ≥ 10.000): null («sin fijar»).
+ */
+export function umbralRelevo(config = {}) {
+  const v = Number(config.relevo?.umbralContexto);
+  return Number.isInteger(v) && v >= 10000 ? v : null;
+}
+export function textoUmbral(config = {}, es = true) {
+  const u = umbralRelevo(config);
+  if (u == null) return es ? 'umbral de relevo: sin fijar (lo fija la coordinadora en wassup.json, relevo.umbralContexto)' : 'hand-over threshold: not set (the coordinator sets relevo.umbralContexto in wassup.json)';
+  return es ? `umbral de relevo: ${u.toLocaleString('es-ES')} tokens (relevo.umbralContexto, el mismo para todas)` : `hand-over threshold: ${u.toLocaleString('en-GB')} tokens (relevo.umbralContexto, the same for everyone)`;
+}
+
+/**
+ * Cierra la ventana vieja por su tty (macOS, Terminal). SOLO si la config lo permite de forma explícita
+ * (relevo.cerrarVentana === true, la decisión del senado): si no, devuelve el aviso para que la cierre la persona.
+ */
+export function cerrarVentana({ tty, config = {}, ejecutar = true }) {
+  if (!/^\/dev\/ttys\d{3}$/.test(String(tty ?? ''))) throw new EquipoError('tty no válido (p. ej. /dev/ttys004).', 'Invalid tty (e.g. /dev/ttys004).');
+  if (config.relevo?.cerrarVentana !== true)
+    return { cerrada: false, aviso: `No tengo permiso para cerrar ventanas (relevo.cerrarVentana no está activado): cierra tú la ventana de ${tty}.` };
+  if (process.platform !== 'darwin') return { cerrada: false, aviso: `Cerrar por tty solo está hecho para macOS: cierra tú la ventana de ${tty}.` };
+  const guion = `tell application "Terminal" to repeat with w in windows\nrepeat with t in tabs of w\nif tty of t is "${tty}" then\nclose w saving no\nreturn "cerrada"\nend if\nend repeat\nend repeat\nreturn "no encontrada"`;
+  if (!ejecutar) return { cerrada: false, guion };
+  const r = execFileSync('osascript', ['-e', guion], { encoding: 'utf8' }).trim();
+  return { cerrada: r === 'cerrada', aviso: r === 'cerrada' ? '' : `No hay ninguna ventana con ${tty}.` };
+}
+
+// ---------- 0.18 · norma de autorrelevo (orden de la persona responsable, 23-11-2026) ----------
+/*
+ * Toda sesión tiene su autorrelevo PROGRAMADO en su máquina (una tarea de la plataforma: launchd en Mac, systemd --user
+ * en Linux, el Programador de tareas en Windows) y PROBADO EN SECO. Cada sesión lo apunta en SU fichero
+ * `autorrelevo/<yo>.json` de la carpeta compartida (un dueño por fichero); `status` y `health` dicen a quién le falta.
+ * `relevo lanzar` comprueba antes (retomar reciente, nada sin leer, ningún proceso largo atado a la sesión) y lanza esa
+ * tarea: en seco por defecto, de verdad solo con --de-verdad.
+ */
+export const RELEVO_RETOMAR_MAX_MIN = 20;
+const ficheroAutorrelevo = (root, me) => path.join(root, 'autorrelevo', `${me}.json`);
+const PLATAFORMA_AR = { darwin: 'mac', mac: 'mac', macos: 'mac', linux: 'linux', win32: 'windows', windows: 'windows' };
+const TAREA_AR = /^[\p{L}\p{N}][\p{L}\p{N}._\\-]{0,127}$/u;
+const FECHA = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * La tarea programada existe en ESTA máquina? `launchctl print gui/<uid>/<t>` · `systemctl --user cat <t>` · `schtasks /query /tn <t>`.
+ * Una plataforma distinta de la de la máquina no se puede comprobar desde aquí: se dice y no se da por buena. Si la herramienta
+ * del sistema no está o falla, tampoco. Devuelve {existe, motivo?}. `ejecutar(cmd, args)` → {status, error?} es sustituible.
+ */
+const ejecutarCorto = (cmd, args) => spawnSync(cmd, args, { encoding: 'utf8', timeout: 20000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+export function comprobarTarea({ plataforma, tarea, plataformaActual = process.platform, uid = typeof process.getuid === 'function' ? process.getuid() : 0, ejecutar = ejecutarCorto }) {
+  const t = String(tarea ?? '');
+  if (!TAREA_AR.test(t)) return { existe: false, motivo: { es: 'tarea de autorrelevo no válida', en: 'invalid self-hand-over task' } };
+  if (PLATAFORMA_AR[String(plataformaActual).toLowerCase()] !== plataforma)
+    return { existe: false, motivo: { es: `la tarea «${t}» es de otra plataforma (${plataforma}) y no se puede comprobar en esta máquina`, en: `task «${t}» is for another platform (${plataforma}) and cannot be checked on this machine` } };
+  const orden = plataforma === 'mac' ? ['launchctl', 'print', `gui/${Number(uid) || 0}/${t}`] : plataforma === 'linux' ? ['systemctl', '--user', 'cat', t] : ['schtasks', '/query', '/tn', t];
+  const r = ejecutar(orden[0], orden.slice(1)) ?? {};
+  if (r.error) return { existe: false, motivo: { es: `no he podido comprobar la tarea «${t}» (${orden[0]}: ${r.error.code ?? r.error.message})`, en: `could not check task «${t}» (${orden[0]}: ${r.error.code ?? r.error.message})` } };
+  if (r.status !== 0) return { existe: false, motivo: { es: `la tarea «${t}» no existe en esta máquina (${orden.join(' ')} → ${r.status})`, en: `task «${t}» does not exist on this machine (${orden.join(' ')} → ${r.status})` } };
+  return { existe: true };
+}
+
+/** Huella del guion de autorrelevo: la de su `<guion>.sha256` (primer valor hexadecimal de 64) frente a la real. {estado: 'coincide'|'DISTINTA'|'sin huella'}. */
+export function huellaGuion(guion) {
+  const f = `${guion}.sha256`;
+  if (!fs.existsSync(f)) return { estado: 'sin huella' };
+  const esperada = /\b[0-9a-f]{64}\b/i.exec(fs.readFileSync(f, 'utf8'))?.[0]?.toLowerCase();
+  if (!esperada) return { estado: 'sin huella' };
+  const real = crypto.createHash('sha256').update(fs.readFileSync(guion)).digest('hex');
+  return { estado: real === esperada ? 'coincide' : 'DISTINTA', esperada, real };
+}
+
+/**
+ * El autorrelevo apuntado, en seco (no lanza nada): existe la tarea o el guion en esta máquina y, si el guion lleva su
+ * `.sha256`, coincide. {estado: 'ok'|'fallo'|'sin apuntar', motivos, avisos}. Es lo que mira `arranque` al empezar la sesión.
+ */
+export function probarAutorrelevo({ root, me, existe = null, plataformaActual }) {
+  const ar = leerAutorrelevo(root, me);
+  if (!ar?.tarea && !ar?.guion) return { estado: 'sin apuntar', motivos: [], avisos: [] };
+  const motivos = [];
+  const avisos = [];
+  const c = existeAutorrelevo({ plataforma: ar.plataforma, tarea: ar.tarea, guion: ar.guion, existe, plataformaActual });
+  if (!c.existe) motivos.push(c.motivo);
+  else if (ar.guion) {
+    const h = huellaGuion(ar.guion);
+    if (h.estado === 'DISTINTA') motivos.push({ es: `la huella del guion ${path.basename(ar.guion)} no coincide con su .sha256: ha cambiado desde que se probó`, en: `the fingerprint of ${path.basename(ar.guion)} does not match its .sha256: it changed since it was tested` });
+    else if (h.estado === 'sin huella') avisos.push({ es: `guion ${path.basename(ar.guion)} sin huella (.sha256): no se puede saber si ha cambiado`, en: `script ${path.basename(ar.guion)} has no fingerprint (.sha256): cannot tell whether it changed` });
+  }
+  return { estado: motivos.length ? 'fallo' : 'ok', motivos, avisos };
+}
+
+/** ¿Existe lo que declara el autorrelevo (el guion, o la tarea de la plataforma)? {existe, motivo?}. */
+function existeAutorrelevo({ plataforma, tarea, guion, existe = null, plataformaActual }) {
+  if (guion) return fs.existsSync(guion) ? { existe: true } : { existe: false, motivo: { es: `el guion ${guion} no existe`, en: `the script ${guion} does not exist` } };
+  if (existe) return existe({ plataforma, tarea }) ? { existe: true } : { existe: false, motivo: { es: `la tarea «${tarea}» no existe en esta máquina`, en: `task «${tarea}» does not exist on this machine` } };
+  return comprobarTarea({ plataforma, tarea, ...(plataformaActual ? { plataformaActual } : {}) });
+}
+
+/**
+ * Apunta (o pone al día) el autorrelevo de una sesión: plataforma, la tarea programada (`tarea`) O el guion que la sesión
+ * ejecuta como hijo directo (`guion`: p. ej. un guion de Windows que busca su claude.exe por los antecesores y por eso no puede
+ * correr como tarea), y la fecha de la prueba en seco. Con `probado` la tarea o el guion TIENEN que existir en esta máquina
+ * (`existe({plataforma, tarea})` es sustituible en pruebas).
+ */
+export function apuntarAutorrelevo({ root, me, plataforma = process.platform, tarea, guion, guionArgs, probado, now = new Date(), existe = null }) {
+  if (!fs.existsSync(path.join(root, 'wassup.json'))) throw new EquipoError(`${root} no es una carpeta de Wassup (falta wassup.json).`, `${root} is not a Wassup folder (wassup.json is missing).`);
+  const sesion = nombreValido(me, 'me');
+  const pl = PLATAFORMA_AR[String(plataforma ?? '').toLowerCase()];
+  if (!pl) throw new EquipoError('--plataforma: mac, linux o windows.', '--plataforma: mac, linux or windows.');
+  const hayGuion = guion != null && guion !== true && String(guion).trim() !== '';
+  const t = hayGuion ? '' : String(tarea ?? '').trim();
+  if (!hayGuion && !TAREA_AR.test(t)) throw new EquipoError('--tarea: el nombre de la tarea programada (letras, números, punto, guion, guion bajo; sin espacios), o --guion <fichero>.', '--tarea: the name of the scheduled task (letters, digits, dot, dash, underscore; no spaces), or --guion <file>.');
+  let args = null;
+  if (guionArgs != null && guionArgs !== true) {
+    args = (Array.isArray(guionArgs) ? guionArgs : String(guionArgs).split(/\s+/)).map(String).filter(Boolean);
+    if (!args.length || args.some((x) => /[\0\r\n]/.test(x))) throw new EquipoError('--guion-args: argumentos no válidos.', '--guion-args: invalid arguments.');
+  }
+  let p = null;
+  if (probado === true) p = ahoraIso(now).slice(0, 10);
+  else if (probado != null && probado !== false) {
+    if (!FECHA.test(String(probado))) throw new EquipoError('--probado: AAAA-MM-DD (o sin valor: hoy).', '--probado: YYYY-MM-DD (or no value: today).');
+    p = String(probado);
+  }
+  const g = hayGuion ? path.resolve(String(guion)) : null;
+  if (p) {
+    const c = existeAutorrelevo({ plataforma: pl, tarea: t, guion: g, existe });
+    if (!c.existe) throw new EquipoError(`--probado: ${c.motivo.es}. Prográmala (o crea el guion), pruébala en seco y vuelve a apuntarla.`, `--probado: ${c.motivo.en}. Schedule it (or create the script), dry-run it and register it again.`);
+  }
+  const previo = leerJson(ficheroAutorrelevo(root, sesion), null);
+  const mismo = previo?.plataforma === pl && (g ? previo?.guion === g : previo?.tarea === t);
+  const d = { sesion, plataforma: pl, ...(g ? { guion: g, ...(args ? { guionArgs: args } : mismo && previo.guionArgs ? { guionArgs: previo.guionArgs } : {}) } : { tarea: t }), probado: p ?? (mismo ? (previo.probado ?? null) : null), apuntado: ahoraIso(now) };
+  escribirJson(ficheroAutorrelevo(root, sesion), d);
+  return d;
+}
+
+export const leerAutorrelevo = (root, me) => leerJson(ficheroAutorrelevo(root, me), null);
+
+/** Estado del autorrelevo de cada sesión: «ok» (programado y probado en seco), «sin probar» o «falta». */
+export function estadoAutorrelevo({ root, sesiones = [] }) {
+  return sesiones.map((s) => {
+    const d = leerAutorrelevo(root, s);
+    return { sesion: s, estado: !d?.tarea && !d?.guion ? 'falta' : d.probado ? 'ok' : 'sin probar', plataforma: d?.plataforma ?? null, tarea: d?.tarea ?? d?.guion ?? null, probado: d?.probado ?? null };
+  });
+}
+
+export function textoAutorrelevo(estados, es = true) {
+  const mal = estados.filter((x) => x.estado !== 'ok');
+  if (!estados.length) return es ? 'autorrelevo: sin sesiones' : 'self-hand-over: no sessions';
+  if (!mal.length) return es ? `autorrelevo: programado y probado en seco en todas (${estados.length})` : `self-hand-over: scheduled and dry-run tested in all (${estados.length})`;
+  const l = mal.map((x) => `${x.sesion} (${es ? x.estado : x.estado === 'falta' ? 'missing' : 'not tested'})`).join(', ');
+  return es ? `autorrelevo: FALTA o sin probar en ${l} · cada una se lo programa al arrancar («relevo autorrelevo») y avisa a la coordinadora` : `self-hand-over: MISSING or not tested in ${l} · each one schedules it on start-up («relevo autorrelevo») and tells the coordinator`;
+}
+
+/** La orden de la plataforma que lanza la tarea programada del autorrelevo (fuera de la sesión: sobrevive a ella). */
+export function ordenAutorrelevo({ plataforma, tarea, uid = typeof process.getuid === 'function' ? process.getuid() : 0 }) {
+  const t = String(tarea ?? '');
+  if (!TAREA_AR.test(t)) throw new EquipoError('Tarea de autorrelevo no válida.', 'Invalid self-hand-over task.');
+  if (plataforma === 'mac') return ['launchctl', 'kickstart', `gui/${Number(uid) || 0}/${t}`];
+  if (plataforma === 'linux') return ['systemctl', '--user', 'start', t];
+  if (plataforma === 'windows') return ['schtasks', '/run', '/tn', t];
+  throw new EquipoError(`Plataforma sin autorrelevo: ${plataforma}.`, `Platform without self-hand-over: ${plataforma}.`);
+}
+
+/**
+ * La orden que ejecuta el guion de autorrelevo COMO HIJO DIRECTO de la sesión (sin tarea programada de por medio) y le pasa el
+ * PID de la sesión: así un guion que busca su claude por los antecesores, o que solo necesita saber cuál es, no falla. Por
+ * extensión: .ps1 → powershell -File <guion> -Pid <pid> · .sh → sh <guion> <pid> · .mjs/.js → node <guion> <pid> · otra → el
+ * propio fichero con <pid>. `args` (plantilla con «{pid}») sustituye a los argumentos por defecto.
+ */
+export function ordenGuion({ guion, pid, args = null }) {
+  const n = Number(pid);
+  if (!Number.isInteger(n) || n <= 0) throw new EquipoError('PID de la sesión no válido.', 'Invalid session PID.');
+  const g = String(guion ?? '');
+  if (!g) throw new EquipoError('Falta el guion.', 'The script is missing.');
+  const ext = path.extname(g).toLowerCase();
+  const por = (plantilla) => plantilla.map((x) => String(x).replaceAll('{pid}', String(n)));
+  if (ext === '.ps1') return ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', g, ...por(args ?? ['-Pid', '{pid}'])];
+  const resto = por(args ?? ['{pid}']);
+  if (ext === '.sh') return ['sh', g, ...resto];
+  if (ext === '.mjs' || ext === '.js' || ext === '.cjs') return [process.execPath, g, ...resto];
+  return [g, ...resto];
+}
+
+/** Lanza la orden y MIRA cómo acaba: {ok, status, salida}. «ok» solo si la orden volvió con 0; nunca «lanzado» a ciegas. */
+export function lanzarOrden({ orden, ejecutar = (c, a) => spawnSync(c, a, { encoding: 'utf8', timeout: 120000, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }) }) {
+  const r = ejecutar(orden[0], orden.slice(1)) ?? {};
+  const salida = `${r.stdout ?? ''}${r.stderr ? `\n${r.stderr}` : ''}`.trim().slice(-600);
+  if (r.error) return { ok: false, status: null, salida: `${r.error.code ?? ''} ${r.error.message}`.trim() };
+  if (r.status !== 0) return { ok: false, status: r.status ?? null, salida: salida || (r.signal ? `señal ${r.signal}` : '') };
+  return { ok: true, status: 0, salida };
+}
+
+/**
+ * Windows: una tarea ELEVADA no ve las unidades mapeadas (usa la ruta UNC, \\servidor\recurso) y una ruta corta 8.3
+ * («PROGRA~1») cambia de una máquina a otra (usa la larga). Devuelve los avisos de una ruta (vacío si está bien).
+ */
+export function avisosRutaWindows(ruta) {
+  const r = String(ruta ?? '');
+  const out = [];
+  if (/^[A-BD-Z]:[\\/]/i.test(r)) out.push({ es: `${r}: unidad con letra; la tarea elevada no ve las unidades mapeadas: usa la ruta UNC (\\\\servidor\\recurso)`, en: `${r}: drive letter; an elevated task does not see mapped drives: use the UNC path (\\\\server\\share)` });
+  if (/(?:^|[\\/])[^\\/]{1,6}~\d+(?:[.\\/]|$)/.test(r)) out.push({ es: `${r}: ruta corta 8.3; usa la ruta larga`, en: `${r}: 8.3 short path; use the long path` });
+  return out;
+}
+
+/**
+ * Procesos largos que NO deben quedar atados a la sesión (si la sesión se cierra, mueren con ella). Se puede cambiar
+ * la lista con `relevo.procesosLargos` en wassup.json. Los servidores MCP de la sesión (llevan «mcp») no cuentan.
+ */
+export const PROCESOS_LARGOS = [
+  'gcloud', 'gsutil', 'ssh', 'scp', 'rsync', 'npm', 'pnpm', 'yarn', 'npx', 'docker', 'terraform', 'kubectl', 'ffmpeg', 'az', 'aws',
+  // 0.18: trabajos de fondo (render, GPU) y servidores de desarrollo: mueren con la sesión igual que un gcloud.
+  'blender', 'comfyui', 'uvicorn', 'gunicorn', 'vite', 'jupyter',
+];
+const baseProg = (x) => String(x ?? '').split(/[\\/]/).pop().replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
+const trozos = (args) => (String(args ?? '').match(/"[^"]*"|\S+/g) ?? []).map((x) => x.replace(/^"|"$/g, ''));
+
+/** Descendientes de `raiz` en la lista de procesos ({pid, ppid, tty, args}). */
+export function descendientesDe(raiz, procesos) {
+  const hijos = new Map();
+  for (const p of procesos) hijos.set(Number(p.ppid), [...(hijos.get(Number(p.ppid)) ?? []), p]);
+  const out = [];
+  const cola = [Number(raiz)];
+  const vistos = new Set(cola);
+  while (cola.length) {
+    for (const h of hijos.get(cola.shift()) ?? []) {
+      if (vistos.has(Number(h.pid))) continue;
+      vistos.add(Number(h.pid));
+      out.push(h);
+      cola.push(Number(h.pid));
+    }
+  }
+  return out;
+}
+
+/**
+ * Procesos largos que siguen colgando de la sesión: al cerrarla, mueren con ella. Lo desacoplado ya no es descendiente:
+ * una tarea programada (launchd, systemd-run, schtasks) lo lanza el sistema, y un `nohup … &` cuyo intérprete ya ha
+ * salido queda adoptado por el proceso 1. (La terminal no sirve de pista: las órdenes de la sesión no tienen.)
+ */
+export function hijosSinDesacoplar({ procesos, raiz, excluir = [], nombres = PROCESOS_LARGOS }) {
+  if (!raiz) return [];
+  const fuera = new Set(excluir.map(Number));
+  const largos = new Set(nombres.map((x) => String(x).toLowerCase()));
+  return descendientesDe(raiz, procesos).filter((p) => {
+    if (fuera.has(Number(p.pid)) || /\bmcp\b|mcp-|-mcp/i.test(String(p.args ?? ''))) return false;
+    const t = trozos(p.args);
+    const es = largos.has(baseProg(t[0])) || (/^(?:node|python3?|py)$/.test(baseProg(t[0])) && largos.has(baseProg(t[1] === '-m' ? t[2] : t[1])));
+    return es;
+  });
+}
+
+/** Procesos del sistema: [{pid, ppid, tty, args}]. */
+export function listarProcesosSistema(plataforma = process.platform) {
+  if (plataforma === 'win32') {
+    const s = execFileSync('powershell', ['-NoProfile', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)" }'], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, windowsHide: true });
+    return s.split(/\r?\n/).filter(Boolean).map((l) => {
+      const [pid, ppid, ...r] = l.split('\t');
+      return { pid: Number(pid), ppid: Number(ppid), tty: null, args: r.join('\t') };
+    });
+  }
+  const s = execFileSync('ps', ['-A', '-o', 'pid=,ppid=,tty=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+  return s.split('\n').filter((l) => l.trim()).map((l) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(l);
+    return m ? { pid: Number(m[1]), ppid: Number(m[2]), tty: m[3], args: m[4] } : null;
+  }).filter(Boolean);
+}
+
+/** La sesión de Claude Code que nos lanza: el primer antepasado cuyo programa se llama «claude». Y la cadena hasta él. */
+export function raizSesion(procesos, pid = process.pid) {
+  const por = new Map(procesos.map((p) => [Number(p.pid), p]));
+  const cadena = [];
+  let p = por.get(Number(pid));
+  for (let i = 0; p && i < 32; i++) {
+    cadena.push(Number(p.pid));
+    const t = trozos(p.args);
+    if (/^claude$/i.test(baseProg(t[0])) || (/^node$/.test(baseProg(t[0])) && /claude/i.test(String(t[1] ?? '')))) return { raiz: Number(p.pid), cadena };
+    p = por.get(Number(p.ppid));
+  }
+  return { raiz: null, cadena };
+}
+
+/**
+ * Antes de autorrelevarse: (1) autorrelevo apuntado y probado en seco, (2) retomar.md de ≤ 20 min, (3) nada sin leer en
+ * el buzón, (4) ningún proceso largo atado a la sesión. Devuelve {ok, motivos, avisos, orden}: con motivos NO se lanza.
+ */
+export function comprobarRelevo({ root, me, retomar, procesos = null, pid = process.pid, sesionPid = null, now = new Date(), plataforma = process.platform, existe = null }) {
+  const cfg = loadConfig(root);
+  if (!cfg.sessions.includes(me)) throw new EquipoError(`--me: «${me}» no es una sesión.`, `--me: «${me}» is not a session.`);
+  const motivos = [];
+  const avisos = [];
+  const ar = leerAutorrelevo(root, me);
+  if (!ar?.tarea && !ar?.guion) motivos.push({ es: 'no tienes autorrelevo apuntado: prográmalo, pruébalo en seco y «relevo autorrelevo --tarea …» (o --guion …)', en: 'no self-hand-over registered: schedule it, dry-run it and «relevo autorrelevo --tarea …» (or --guion …)' });
+  else {
+    if (!ar.probado) motivos.push({ es: 'tu autorrelevo no está probado en seco («relevo autorrelevo --tarea … --probado»)', en: 'your self-hand-over has not been dry-run tested' });
+    // 0.18: lo apuntado tiene que existir AHORA en esta máquina (un fichero de otra máquina o una tarea borrada no se lanza).
+    const c = probarAutorrelevo({ root, me, existe, plataformaActual: plataforma });
+    motivos.push(...c.motivos);
+    avisos.push(...c.avisos);
+  }
+  if (!retomar || retomar === true) motivos.push({ es: 'falta --retomar <retomar.md>', en: '--retomar <retomar.md> is missing' });
+  else if (!fs.existsSync(String(retomar))) motivos.push({ es: `no existe ${retomar}`, en: `${retomar} does not exist` });
+  else {
+    const edad = Math.floor((now.getTime() - fs.statSync(String(retomar)).mtimeMs) / 60000);
+    if (edad > RELEVO_RETOMAR_MAX_MIN) motivos.push({ es: `retomar.md tiene ${edad} min (como mucho ${RELEVO_RETOMAR_MAX_MIN}): reescríbelo entero`, en: `retomar.md is ${edad} min old (${RELEVO_RETOMAR_MAX_MIN} at most): rewrite it whole` });
+  }
+  const sinLeer = unread({ root, me }).reduce((k, u) => k + u.messages.length, 0);
+  if (sinLeer) motivos.push({ es: `${sinLeer} mensaje(s) sin leer en el buzón`, en: `${sinLeer} unread message(s) in the mailbox` });
+  const porContestar = pendingAnswers({ root, me }).length;
+  if (porContestar) avisos.push({ es: `${porContestar} mensaje(s) esperan respuesta tuya: que estén en el retomar`, en: `${porContestar} message(s) expect an answer from you: put them in the retomar` });
+  if (plataforma === 'win32') for (const r of [root, retomar].filter((x) => x && x !== true)) avisos.push(...avisosRutaWindows(r));
+  let lista = procesos;
+  if (!lista) {
+    try {
+      lista = listarProcesosSistema(plataforma);
+    } catch {
+      lista = null;
+      avisos.push({ es: 'no he podido listar los procesos: comprueba tú que no queda nada largo atado a la sesión', en: 'could not list processes: check yourself that nothing long is tied to the session' });
+    }
+  }
+  if (lista) {
+    const det = raizSesion(lista, pid);
+    const cadena = det.cadena;
+    const raiz = sesionPid ?? det.raiz;
+    if (!raiz) avisos.push({ es: 'no encuentro el proceso de la sesión: comprueba tú los procesos hijos', en: 'session process not found: check child processes yourself' });
+    const nombres = Array.isArray(cfg.relevo?.procesosLargos) && cfg.relevo.procesosLargos.length ? cfg.relevo.procesosLargos : PROCESOS_LARGOS;
+    const atados = hijosSinDesacoplar({ procesos: lista, raiz, excluir: cadena, nombres });
+    if (atados.length)
+      motivos.push({
+        es: `${atados.length} proceso(s) largo(s) atados a la sesión (morirían con ella): ${atados.map((p) => `${p.pid} ${baseProg(trozos(p.args)[0])}`).join(', ')} · relánzalos desacoplados (tarea programada, o nohup con registro en disco) o espera a que acaben`,
+        en: `${atados.length} long process(es) tied to the session (they would die with it): ${atados.map((p) => `${p.pid} ${baseProg(trozos(p.args)[0])}`).join(', ')} · relaunch them detached (scheduled task, or nohup with a log on disk) or wait for them to finish`,
+      });
+  }
+  let orden = null;
+  if (ar?.guion) {
+    // Un guion se ejecuta como hijo de la sesión y necesita su PID: el forzado (--pid) o el del claude que nos lanza.
+    const pidSesion = sesionPid ?? (lista ? raizSesion(lista, pid).raiz : null);
+    if (!pidSesion) motivos.push({ es: 'no encuentro el PID de la sesión para pasárselo al guion: dímelo con --pid <PID de la sesión>', en: 'cannot find the session PID to give the script: pass it with --pid <session PID>' });
+    else orden = ordenGuion({ guion: ar.guion, pid: pidSesion, args: ar.guionArgs ?? null });
+  } else if (ar?.tarea) orden = ordenAutorrelevo({ plataforma: ar.plataforma, tarea: ar.tarea });
+  return { ok: !motivos.length, motivos, avisos, orden };
+}
+
+// ---------- 0.18 · puerta de cuota común ----------
+/**
+ * `cuota --puerta <tope>`: 0 = sigue, 3 = para. Lee el cuota.json que escribe la barra de cuota (ruta en wassup.json,
+ * `cuota.fichero`, relativa a la carpeta compartida; si no, `<carpeta>/cuota.json`). Para si el % semanal llega al tope,
+ * si las 5 horas están casi agotadas, si el dato es viejo o no está (ante la duda, se para) y, con --nube, en ROJO o NEGRO.
+ */
+export const CUOTA_MAX_MIN = 30;
+export function ficheroCuota(root, config = {}) {
+  const f = config.cuota?.fichero;
+  return f ? path.resolve(root, String(f)) : path.join(root, 'cuota.json');
+}
+/**
+ * El cuota.json se acepta en dos formatos: el de `scripts/cuota.mjs` (`semanal_pct`, `cinco_horas_pct`, `actualizado` en ISO 8601)
+ * y el de las barras de estado de otros equipos (`semanal`, `cinco_horas`, `leido` en segundos epoch; también vale en
+ * milisegundos). Si vienen los dos, manda el de Wassup. Devuelve {semanal_pct, cinco_horas_pct, nivel, ms} o null (sin dato válido).
+ */
+export function normalizarCuota(r) {
+  if (!r || typeof r !== 'object') return null;
+  const semanal = typeof r.semanal_pct === 'number' ? r.semanal_pct : typeof r.semanal === 'number' ? r.semanal : null;
+  if (semanal == null || !Number.isFinite(semanal)) return null;
+  const cinco = typeof r.cinco_horas_pct === 'number' ? r.cinco_horas_pct : typeof r.cinco_horas === 'number' ? r.cinco_horas : 0;
+  let ms = r.actualizado != null ? new Date(r.actualizado).getTime() : NaN;
+  if (!Number.isFinite(ms) && typeof r.leido === 'number' && Number.isFinite(r.leido)) ms = r.leido >= 1e11 ? r.leido : r.leido * 1000;
+  return { semanal_pct: semanal, cinco_horas_pct: cinco, nivel: r.nivel, ms };
+}
+export function puertaCuota({ registro, tope, nube = false, maxMin = CUOTA_MAX_MIN, now = new Date() }) {
+  const t = Number(tope);
+  if (!Number.isFinite(t) || t <= 0 || t > 100) throw new WassupError('--puerta <tope>: un % entre 1 y 100.', '--puerta <limit>: a % between 1 and 100.');
+  const q = normalizarCuota(registro);
+  if (!q) return { sigue: false, es: 'sin dato de cuota: se para', en: 'no quota data: stop' };
+  registro = q;
+  const edad = (now.getTime() - registro.ms) / 60000;
+  if (!Number.isFinite(edad) || edad > maxMin) return { sigue: false, es: `dato de cuota viejo (${Number.isFinite(edad) ? Math.round(edad) : '?'} min): se para`, en: `stale quota data (${Number.isFinite(edad) ? Math.round(edad) : '?'} min): stop` };
+  if (registro.semanal_pct >= t) return { sigue: false, es: `semanal ${registro.semanal_pct} % ≥ tope ${t} %: se para`, en: `weekly ${registro.semanal_pct} % ≥ limit ${t} %: stop` };
+  if ((registro.cinco_horas_pct ?? 0) >= 99) return { sigue: false, es: `5 horas al ${registro.cinco_horas_pct} %: se para`, en: `5 hours at ${registro.cinco_horas_pct} %: stop` };
+  if (nube && ['ROJO', 'NEGRO'].includes(registro.nivel)) return { sigue: false, es: `nivel ${registro.nivel}: nada nuevo en la nube`, en: `level ${registro.nivel}: nothing new in the cloud` };
+  return { sigue: true, es: `sigue · semanal ${registro.semanal_pct} % < ${t} % · ${registro.nivel ?? '?'}`, en: `go · weekly ${registro.semanal_pct} % < ${t} % · ${registro.nivel ?? '?'}` };
+}
+
+// ---------- P1 · recordatorios que sobreviven al relevo ----------
+
+const ficheroRecordatorios = (root, me) => path.join(root, `recordatorios-${me}.json`);
+
+export function nuevoRecordatorio({ root, me, hora, texto, now = new Date() }) {
+  const cuando = new Date(String(hora ?? '').replace(' ', 'T'));
+  if (Number.isNaN(cuando.getTime())) throw new EquipoError('Hora no válida: usa AAAA-MM-DD HH:MM.', 'Invalid time: use YYYY-MM-DD HH:MM.');
+  if (!String(texto ?? '').trim()) throw new EquipoError('Falta --texto.', '--texto is required.');
+  const f = ficheroRecordatorios(root, nombreValido(me, 'me'));
+  const l = leerJson(f, []);
+  const r = { id: (l.at(-1)?.id ?? 0) + 1, hora: cuando.toISOString(), texto: String(texto).trim(), estado: 'pendiente', creado: ahoraIso(now) };
+  escribirJson(f, [...l, r]);
+  return r;
+}
+
+/** Al arrancar: los que aún no han pasado (para volver a programarlos) y los que pasaron sin hacerse. */
+export function recordatoriosPendientes({ root, me, now = new Date() }) {
+  const l = leerJson(ficheroRecordatorios(root, nombreValido(me, 'me')), []).filter((r) => r.estado === 'pendiente');
+  return { futuros: l.filter((r) => new Date(r.hora) > now), pasados: l.filter((r) => new Date(r.hora) <= now) };
+}
+
+export function recordatorioHecho({ root, me, id }) {
+  const f = ficheroRecordatorios(root, nombreValido(me, 'me'));
+  const l = leerJson(f, []);
+  const r = l.find((x) => x.id === Number(id));
+  if (!r) throw new EquipoError(`No hay recordatorio ${id}.`, `No reminder ${id}.`);
+  r.estado = 'hecho';
+  escribirJson(f, l);
+  return r;
+}
+
+// ---------- P2 · frases de autorización por ventana ----------
+
+const ficheroFrases = (root, me) => path.join(root, `frases-${me}.json`);
+
+/** Apunta una frase de autorización de la persona responsable: literal, con hora, ventana (ref) y alcance. */
+export function apuntarFrase({ root, me, ventana, alcance, texto, now = new Date() }) {
+  if (!ventana) throw new EquipoError('Falta --ventana (la ref de la ventana en la que se dijo).', '--ventana is required (the ref of the window where it was said).');
+  if (!String(texto ?? '').trim()) throw new EquipoError('Falta --texto (la frase literal).', '--texto is required (the literal phrase).');
+  const f = ficheroFrases(root, nombreValido(me, 'me'));
+  const l = leerJson(f, []);
+  const r = { id: (l.at(-1)?.id ?? 0) + 1, ventana: String(ventana), alcance: String(alcance ?? '').trim() || 'sin alcance escrito', texto: String(texto).trim(), hora: ahoraIso(now) };
+  escribirJson(f, [...l, r]);
+  return r;
+}
+
+/** Las frases valen solo en la ventana en la que se dijeron: al relevarla, caducan solas. */
+export function frasesVigentes({ root, me, ventana }) {
+  const l = leerJson(ficheroFrases(root, nombreValido(me, 'me')), []);
+  return { vigentes: l.filter((x) => x.ventana === String(ventana)), caducadas: l.filter((x) => x.ventana !== String(ventana)) };
+}
+
+// ---------- C2 · P5 · aviso de entrega con el diff ----------
+
+const ES_TEST = /(^|\/)(tests?|__tests__|e2e)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+
+/** Ficheros y tests de base..nuevo en un repo. */
+export function diffEntrega({ repo, base, nuevo }) {
+  const ficheros = git(repo, 'diff', '--name-status', `${base}..${nuevo}`).split('\n').filter(Boolean).map((l) => {
+    const [estado, ...resto] = l.split('\t');
+    return { estado: estado[0], fichero: resto.at(-1) };
+  });
+  const commits = git(repo, 'log', '--format=%h %s', `${base}..${nuevo}`).split('\n').filter(Boolean);
+  return { ficheros, commits, tests: ficheros.filter((x) => ES_TEST.test(x.fichero)) };
+}
+
+/**
+ * Texto del aviso de entrega. P5: las cifras van «comprobado: X» (lo ha vuelto a pasar quien entrega) o
+ * «según el subagente: X»; sin ninguna de las dos, el aviso lo dice.
+ */
+const necesitaTexto = (bases) => (bases.length ? `Necesita: ${bases.map((b) => b.slice(0, 12)).join(', ')} (quien lo reciba tiene que tener esa base; si no, que pida el completo)` : 'Completo: no necesita ninguna base');
+
+export function avisoEntrega({ repo, base, nuevo, sustituye, comprobado, segunSubagente, bundle, sha }) {
+  const d = diffEntrega({ repo, base, nuevo });
+  const corto = (h) => git(repo, 'rev-parse', '--short', h);
+  const lineas = [
+    `Entrega ${corto(base)}..${corto(nuevo)}${sustituye ? ` · sustituye a ${sustituye}` : ''}`,
+    ...(bundle ? [`Bundle: ${bundle}${sha ? ` · sha256 ${sha}` : ''}`] : []),
+    // 0.16 (W-C6): qué base tiene que tener quien lo reciba.
+    ...(bundle && fs.existsSync(bundle) ? [necesitaTexto(basesDeBundle(bundle))] : []),
+    `Commits (${d.commits.length}):`,
+    ...d.commits.map((c) => `- ${c}`),
+    `Ficheros (${d.ficheros.length}): ${d.ficheros.map((x) => `${x.estado} ${x.fichero}`).join(' · ')}`,
+    `Tests tocados (${d.tests.length}): ${d.tests.map((x) => x.fichero).join(' · ') || 'ninguno'}`,
+    comprobado ? `Cifras comprobadas por quien entrega: ${comprobado}` : segunSubagente ? `Cifras según el subagente (sin volver a pasarlas): ${segunSubagente}` : 'Cifras: SIN COMPROBAR (ni «comprobado» ni «según el subagente»).',
+    'Para la re-QA basta con este diff.',
+  ];
+  return { texto: lineas.join('\n'), ...d };
+}
+
+// ---------- F1 · VIGENTE.md ----------
+
+const ficheroVigentes = (root) => path.join(root, 'vigentes.json');
+
+function renderVigente(v) {
+  const filas = Object.values(v.entradas).sort((a, b) => a.rama.localeCompare(b.rama) || b.desde.localeCompare(a.desde));
+  return [
+    '# VIGENTE · qué bundle vale de cada rama',
+    'Lo escribe `wassup.mjs vigente`: no lo edites a mano. Cita esta tabla en vez de repetir hashes en cada mensaje.',
+    '',
+    '| Rama | Hash | sha256 | Fichero | Estado | Quién | Desde |',
+    '|---|---|---|---|---|---|---|',
+    ...filas.map((e) => `| ${e.rama} | ${e.hash} | ${e.sha256 ? `${e.sha256.slice(0, 8)}…${e.sha256.slice(-6)}` : '—'} | ${e.fichero ?? '—'} | ${e.estado === 'vigente' ? '**VIGENTE**' : 'obsoleto'} | ${e.por} | ${e.desde} |`),
+    '',
+  ].join('\n');
+}
+
+/** Marca un bundle como vigente de su rama: el anterior vigente de esa rama pasa a obsoleto. */
+export function ponerVigente({ root, rama, hash, sha256: sha, fichero, por, now = new Date() }) {
+  if (!rama || !hash || !por) throw new EquipoError('Faltan --rama, --hash o --por.', '--rama, --hash and --por are required.');
+  if (!/^[0-9a-f]{7,40}$/i.test(String(hash))) throw new EquipoError('Hash no válido.', 'Invalid hash.');
+  if (sha && !/^[0-9a-f]{64}$/i.test(String(sha))) throw new EquipoError('sha256 no válido (64 caracteres hexadecimales).', 'Invalid sha256 (64 hex characters).');
+  const f = ficheroVigentes(root);
+  return conCerrojo(f, () => {
+    const v = leerJson(f, { entradas: {} });
+    for (const e of Object.values(v.entradas)) if (e.rama === rama && e.estado === 'vigente') e.estado = 'obsoleto';
+    const e = { rama: String(rama), hash: String(hash), sha256: sha ? String(sha) : null, fichero: fichero ? path.basename(String(fichero)) : null, estado: 'vigente', por: String(por), desde: ahoraIso(now) };
+    v.entradas[`${rama}@${hash}`] = e;
+    escribirJson(f, v);
+    escribirAtomico(path.join(root, 'VIGENTE.md'), renderVigente(v));
+    return e;
+  });
+}
+
+export function vigenteDe({ root, rama }) {
+  const v = leerJson(ficheroVigentes(root), { entradas: {} });
+  return Object.values(v.entradas).find((e) => e.rama === rama && e.estado === 'vigente') ?? null;
+}
+
+// ---------- C1 · E6 · bundles ----------
+
+/**
+ * C1: crea el bundle en una carpeta LOCAL, lo verifica, calcula su sha256, lo copia a la carpeta compartida y
+ * comprueba que la copia tiene el mismo sha256 (un volumen de red puede dar SIGBUS o dejarlo a medias).
+ */
+export function crearBundle({ repo, rango, rama, completo = false, destino, nombre, root, por, now = new Date() }) {
+  // 0.16 (W-C6): --completo saca el bundle entero de la rama, sin base (para quien no tiene la anterior).
+  const [base, punta = rama] = completo ? [null, rama ?? rango] : String(rango ?? '').split('..');
+  if (completo ? !punta : !base || !punta) throw new EquipoError(completo ? 'Falta --rama.' : 'Falta --rango base..rama (o --completo --rama r).', completo ? '--rama is required.' : '--rango base..branch is required (or --completo --rama r).');
+  const hash = git(repo, 'rev-parse', '--short', punta);
+  const fichero = nombre ?? `${path.basename(path.resolve(repo))}-${punta.replace(/[^\w.-]+/g, '-')}-${hash}${completo ? '-completo' : ''}.bundle`;
+  const local = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wassup-bundle-')), fichero);
+  git(repo, 'bundle', 'create', local, completo ? punta : `${base}..${punta}`);
+  git(repo, 'bundle', 'verify', local);
+  const necesita = basesDeBundle(local);
+  const sha = sha256(local);
+  fs.mkdirSync(destino, { recursive: true });
+  const final = path.join(destino, fichero);
+  fs.copyFileSync(local, final);
+  const shaCopia = sha256(final);
+  if (shaCopia !== sha) throw new EquipoError(`La copia en ${destino} no coincide (sha256 distinto): vuelve a copiarla.`, `The copy in ${destino} does not match (different sha256): copy it again.`);
+  const vigente = root && por ? ponerVigente({ root, rama: punta, hash, sha256: sha, fichero: final, por, now }) : null;
+  return { fichero: final, hash, sha256: sha, necesita, vigente };
+}
+
+/**
+ * 0.16 (W-C6): las bases que pide un bundle incremental (las líneas «-<sha>» de su cabecera, antes de la línea en
+ * blanco). Vacía = bundle completo. Se lee la cabecera sin git: vale también para avisar antes de mandarlo.
+ */
+export function basesDeBundle(fichero) {
+  const fd = fs.openSync(fichero, 'r');
+  try {
+    const buf = Buffer.alloc(256 * 1024);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const cab = buf.subarray(0, n).toString('latin1');
+    const fin = cab.indexOf('\n\n');
+    return (fin >= 0 ? cab.slice(0, fin) : cab)
+      .split('\n')
+      .filter((l) => /^-[0-9a-f]{40,64}\b/.test(l))
+      .map((l) => l.slice(1).split(' ')[0]);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const tieneCommit = (repo, h) => {
+  try {
+    git(repo, 'cat-file', '-e', `${h}^{commit}`);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * E6: importa un bundle para la QA. Lo copia antes a local, comprueba el sha256 y hace el fetch a refs/qa/<rama>
+ * (nunca a refs/heads: en un espejo --mirror, un fetch --prune lo borraría). Con --worktree crea un worktree limpio
+ * y, si el package-lock.json es igual al de --node-modules, enlaza su node_modules.
+ */
+export function importarBundle({ fichero, sha256: shaEsperado, repo, rama, worktree, nodeModules }) {
+  if (!shaEsperado || shaEsperado === true) throw new EquipoError('Falta --sha256 (el que te han pasado con el bundle).', '--sha256 is required (the one sent with the bundle).');
+  // BAJA-1 de la QA de la 0.16: uno mal escrito no es «falta».
+  if (!/^[0-9a-f]{64}$/i.test(String(shaEsperado))) throw new EquipoError('--sha256 no válido: tienen que ser 64 caracteres hexadecimales (el que te han pasado con el bundle).', 'Invalid --sha256: it must be 64 hexadecimal characters (the one sent with the bundle).');
+  const local = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wassup-qa-')), path.basename(fichero));
+  const ref = `refs/qa/${rama}`;
+  let sha;
+  try {
+    fs.copyFileSync(fichero, local);
+    sha = sha256(local);
+    if (sha !== String(shaEsperado).toLowerCase()) throw new EquipoError(`El sha256 no coincide: ${sha}. No se importa.`, `sha256 mismatch: ${sha}. Not imported.`);
+    // 0.16 (W-C6): la base que pide un bundle incremental se mira ANTES, y se dice cuál falta.
+    const faltan = basesDeBundle(local).filter((b) => !tieneCommit(repo, b));
+    if (faltan.length)
+      throw new EquipoError(
+        `A este repo le falta la base que pide el bundle: ${faltan.map((b) => b.slice(0, 12)).join(', ')}. No se importa: pide el bundle completo (bundle crear --completo) o importa antes el de esa base.`,
+        `This repo lacks the base the bundle needs: ${faltan.map((b) => b.slice(0, 12)).join(', ')}. Not imported: ask for the full bundle (bundle crear --completo) or import the one with that base first.`,
+      );
+    // Se verifica en el repo de la QA: es el que tiene que tener la base que el bundle pide.
+    try {
+      git(repo, 'bundle', 'verify', local);
+    } catch {
+      throw new EquipoError('El bundle no se puede verificar en este repo (¿le falta la base?). No se importa.', 'The bundle cannot be verified in this repo (is the base missing?). Not imported.');
+    }
+    const cabezas = git(repo, 'bundle', 'list-heads', local).split('\n').filter(Boolean).map((l) => l.split(' ')[1]);
+    const origen = cabezas.find((h) => h.endsWith(`/${rama}`)) ?? (cabezas.length === 1 ? cabezas[0] : null);
+    if (!origen)
+      throw new EquipoError(
+        cabezas.length ? `El bundle no trae la rama ${rama}; trae: ${cabezas.join(', ')}. Indica cuál con --rama.` : 'El bundle no trae ninguna rama.',
+        cabezas.length ? `The bundle does not carry branch ${rama}; it carries: ${cabezas.join(', ')}. Say which with --rama.` : 'The bundle has no branch.',
+      );
+    git(repo, 'fetch', '--no-tags', local, `+${origen}:${ref}`);
+  } finally {
+    // La copia local era solo para leerla sin la red: se borra siempre, también si algo falla (es nuestra, de un mkdtemp).
+    fs.rmSync(path.dirname(local), { recursive: true, force: true });
+  }
+  const hash = git(repo, 'rev-parse', '--short', ref);
+  let enlace = null;
+  if (worktree) {
+    git(repo, 'worktree', 'add', '--detach', worktree, ref);
+    if (nodeModules) {
+      const lockA = path.join(worktree, 'package-lock.json');
+      const lockB = path.join(path.dirname(nodeModules), 'package-lock.json');
+      if (fs.existsSync(lockA) && fs.existsSync(lockB) && sha256(lockA) === sha256(lockB)) {
+        fs.symlinkSync(nodeModules, path.join(worktree, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+        enlace = nodeModules;
+      }
+    }
+  }
+  return { ref, hash, sha256: sha, worktree: worktree ?? null, nodeModules: enlace };
+}
+
+// ---------- F2 · cola con caducidad ----------
+
+const ficheroCola = (root) => path.join(root, 'cola.json');
+export const HORAS_VIEJA = 48;
+
+export function encolar({ root, por, texto, now = new Date() }) {
+  if (!String(texto ?? '').trim()) throw new EquipoError('Falta --texto.', '--texto is required.');
+  const f = ficheroCola(root);
+  return conCerrojo(f, () => {
+    const l = leerJson(f, []);
+    const e = { id: (l.at(-1)?.id ?? 0) + 1, texto: String(texto).trim(), por: String(por), estado: 'pendiente', creado: ahoraIso(now), tocado: ahoraIso(now) };
+    escribirJson(f, [...l, e]);
+    return e;
+  });
+}
+
+const esVieja = (e, now) => e.estado === 'pendiente' && now - new Date(e.tocado) > HORAS_VIEJA * 3600e3;
+
+export function verCola({ root, now = new Date() }) {
+  return leerJson(ficheroCola(root), []).map((e) => ({ ...e, vieja: esVieja(e, now) }));
+}
+
+/** Tomar un encargo VIEJO exige confirmarlo (--confirmo): no se ejecuta una cola olvidada de hace días. */
+export function tomarDeCola({ root, por, id, confirmo = false, now = new Date() }) {
+  const f = ficheroCola(root);
+  return conCerrojo(f, () => {
+    const l = leerJson(f, []);
+    const e = l.find((x) => x.id === Number(id));
+    if (!e) throw new EquipoError(`No hay encargo ${id}.`, `No item ${id}.`);
+    if (e.estado !== 'pendiente') throw new EquipoError(`El encargo ${id} ya está ${e.estado}.`, `Item ${id} is already ${e.estado}.`);
+    if (esVieja(e, now) && !confirmo) throw new EquipoError(`El encargo ${id} es VIEJO (más de ${HORAS_VIEJA} h sin tocar): confírmalo con quien lo pidió y repite con --confirmo.`, `Item ${id} is OLD (over ${HORAS_VIEJA} h untouched): confirm it with whoever asked and repeat with --confirmo.`, 3);
+    Object.assign(e, { estado: 'en curso', por: String(por), tocado: ahoraIso(now) });
+    escribirJson(f, l);
+    return e;
+  });
+}
+
+// ---------- F3 · reserva de recursos ----------
+
+const ficheroReservas = (root) => path.join(root, 'reservas.json');
+
+/** Toma un recurso (puerto:9350, emulador, gpu…) con dueño y caducidad (2 h por defecto). Ocupado: código 3. */
+export function reservar({ root, me, recurso, horas = 2, tarea, pid, now = new Date() }) {
+  const r = String(recurso ?? '').trim();
+  // 0.16 (W-C5): con --pid, la reserva guarda el proceso y su carpeta de trabajo: «reserva liberar» para SOLO ese.
+  let proceso = null;
+  if (pid !== undefined && pid !== true) {
+    const p = Number(pid);
+    if (!Number.isInteger(p) || p <= 1) throw new EquipoError('--pid no válido.', 'Invalid --pid.');
+    if (!procesoVivo(p)) throw new EquipoError(`No hay ningún proceso ${p} vivo.`, `No live process ${p}.`);
+    proceso = { pid: p, cwd: cwdDeProceso(p) };
+  }
+  if (!r) throw new EquipoError('Falta --recurso (p. ej. puerto:9350, emulador, gpu).', '--recurso is required (e.g. puerto:9350, emulador, gpu).');
+  const f = ficheroReservas(root);
+  return conCerrojo(f, () => {
+    const l = leerJson(f, {});
+    const x = l[r];
+    if (x && x.dueno !== me && new Date(x.caduca) > now) throw new EquipoError(`${r} lo tiene ${x.dueno} hasta ${x.caduca}${x.tarea ? ` («${x.tarea}»)` : ''}.`, `${r} is held by ${x.dueno} until ${x.caduca}${x.tarea ? ` («${x.tarea}»)` : ''}.`, 3);
+    l[r] = { dueno: String(me), tarea: tarea ?? null, desde: ahoraIso(now), caduca: new Date(now.getTime() + Number(horas) * 3600e3).toISOString(), ...(proceso ?? {}) };
+    escribirJson(f, l);
+    return { recurso: r, ...l[r] };
+  });
+}
+
+export function soltarReserva({ root, me, recurso }) {
+  const f = ficheroReservas(root);
+  return conCerrojo(f, () => {
+    const l = leerJson(f, {});
+    const x = l[recurso];
+    if (!x) return { soltada: false };
+    if (x.dueno !== me) throw new EquipoError(`${recurso} es de ${x.dueno}: solo lo suelta su dueño.`, `${recurso} belongs to ${x.dueno}: only its owner releases it.`);
+    delete l[recurso];
+    escribirJson(f, l);
+    return { soltada: true };
+  });
+}
+
+export const procesoVivo = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+};
+
+/** Carpeta de trabajo de un proceso (Linux: /proc; macOS: lsof). En Windows, o si no se puede leer: null. */
+export function cwdDeProceso(pid) {
+  try {
+    if (process.platform === 'linux') return fs.readlinkSync(`/proc/${pid}/cwd`);
+    if (process.platform === 'darwin') {
+      const o = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      return o.split('\n').find((l) => l.startsWith('n'))?.slice(1) || null;
+    }
+  } catch {
+    /* sin permiso o ya no está */
+  }
+  return null;
+}
+
+/**
+ * 0.16 (W-C5): para el proceso de MI reserva y la suelta. Nunca un patrón (pkill -f): solo el PID apuntado, y solo
+ * si sigue en la misma carpeta de trabajo (un PID se reutiliza). Si la carpeta no se puede comprobar (Windows),
+ * hace falta --confirmo. Si el proceso ya no está, solo se suelta la reserva.
+ */
+export function liberarReserva({ root, me, recurso, confirmo = false, matar = (pid) => process.kill(pid, 'SIGTERM') }) {
+  const x = leerJson(ficheroReservas(root), {})[recurso];
+  if (!x) throw new EquipoError(`No hay ninguna reserva de ${recurso}.`, `There is no reservation of ${recurso}.`);
+  if (x.dueno !== me) throw new EquipoError(`${recurso} es de ${x.dueno}: solo lo libera su dueño.`, `${recurso} belongs to ${x.dueno}: only its owner frees it.`);
+  let parado = null;
+  if (x.pid && procesoVivo(x.pid)) {
+    const ahora = cwdDeProceso(x.pid);
+    if (x.cwd && ahora && ahora !== x.cwd)
+      throw new EquipoError(`El proceso ${x.pid} ya no es el de la reserva (trabaja en ${ahora}, no en ${x.cwd}): no se para nada.`, `Process ${x.pid} is no longer the reserved one (it works in ${ahora}, not ${x.cwd}): nothing is stopped.`, 3);
+    if ((!x.cwd || !ahora) && !confirmo)
+      throw new EquipoError(`No se puede comprobar la carpeta del proceso ${x.pid}: si de verdad es el tuyo, repite con --confirmo.`, `The working folder of process ${x.pid} cannot be checked: if it really is yours, repeat with --confirmo.`, 3);
+    matar(x.pid);
+    parado = x.pid;
+  }
+  soltarReserva({ root, me, recurso });
+  return { recurso, parado };
+}
+
+export function verReservas({ root, now = new Date() }) {
+  return Object.entries(leerJson(ficheroReservas(root), {})).map(([recurso, x]) => ({ recurso, ...x, caducada: new Date(x.caduca) <= now }));
+}
+
+// ---------- C6 · cambio de prioridad limpio ----------
+
+const ficheroPausa = (root, me) => path.join(root, `pausa-${me}.md`);
+
+/** Antes de cambiar de tarea por un URGENTE: deja escrito qué queda a medias (HEAD y cambios sin commit). */
+export function pausar({ root, me, motivo, repo, aMedias, now = new Date() }) {
+  if (!String(motivo ?? '').trim()) throw new EquipoError('Falta --motivo (qué te hace cambiar de tarea).', '--motivo is required (what makes you switch).');
+  let estadoRepo = null;
+  if (repo) {
+    const rama = git(repo, 'rev-parse', '--abbrev-ref', 'HEAD');
+    const head = git(repo, 'log', '-1', '--format=%h %s');
+    const cambios = git(repo, 'status', '--short').split('\n').filter(Boolean);
+    estadoRepo = { repo: path.resolve(repo), rama, head, cambios };
+  }
+  const texto = [
+    `# En pausa · ${me}`,
+    `Desde: ${ahoraIso(now)} · Motivo: ${String(motivo).trim()}`,
+    '',
+    `Queda a medias: ${String(aMedias ?? '').trim() || '(sin escribir)'}`,
+    ...(estadoRepo
+      ? ['', `Repo: ${estadoRepo.repo} · rama ${estadoRepo.rama} · HEAD ${estadoRepo.head}`, estadoRepo.cambios.length ? `Cambios sin commit (${estadoRepo.cambios.length}): haz un commit WIP o déjalos anotados aquí.` : 'Sin cambios sin commit.', ...estadoRepo.cambios.map((c) => `- ${c}`)]
+      : []),
+    '',
+  ].join('\n');
+  escribirAtomico(ficheroPausa(root, me), texto);
+  return { fichero: ficheroPausa(root, me), sinCommit: estadoRepo?.cambios.length ?? 0, texto };
+}
+
+export function reanudar({ root, me }) {
+  const f = ficheroPausa(root, me);
+  if (!fs.existsSync(f)) return { habia: false };
+  const texto = fs.readFileSync(f, 'utf8');
+  fs.renameSync(f, `${f.replace(/\.md$/, '')}-${Date.now()}.hecha.md`);
+  return { habia: true, texto };
+}
+
+// ---------- E1 · dictamen y puerta de despliegue ----------
+
+const VEREDICTOS = ['APTO', 'APTO-CON-CONDICION', 'NO-APTO'];
+const ficheroDictamen = (root, hash) => path.join(root, 'dictamenes', `DICTAMEN-${hash}.json`);
+
+export function darDictamen({ root, por, hash, veredicto, porcentaje, gravedades = {}, condiciones = [], now = new Date() }) {
+  const h = String(hash ?? '');
+  if (!/^[0-9a-f]{7,40}$/i.test(h)) throw new EquipoError('Hash no válido.', 'Invalid hash.');
+  const v = String(veredicto ?? '').toUpperCase();
+  if (!VEREDICTOS.includes(v)) throw new EquipoError(`Veredicto: ${VEREDICTOS.join(', ')}.`, `Verdict: ${VEREDICTOS.join(', ')}.`);
+  if (v === 'APTO-CON-CONDICION' && !condiciones.length) throw new EquipoError('Un APTO con condición necesita al menos una --condicion.', 'A conditional APTO needs at least one --condicion.');
+  const d = { hash: h, veredicto: v, por: String(por), porcentaje: porcentaje ?? null, gravedades, condiciones: condiciones.map((t, i) => ({ n: i + 1, texto: String(t), abierta: true })), fecha: ahoraIso(now) };
+  escribirJson(ficheroDictamen(root, h), d);
+  return d;
+}
+
+export function cerrarCondicion({ root, hash, n, por, now = new Date() }) {
+  const f = ficheroDictamen(root, hash);
+  const d = leerJson(f, null);
+  if (!d) throw new EquipoError(`No hay dictamen de ${hash}.`, `No verdict for ${hash}.`);
+  const c = d.condiciones.find((x) => x.n === Number(n));
+  if (!c) throw new EquipoError(`No hay condición ${n}.`, `No condition ${n}.`);
+  Object.assign(c, { abierta: false, cerradaPor: String(por), cerrada: ahoraIso(now) });
+  escribirJson(f, d);
+  return d;
+}
+
+/** La puerta: se puede desplegar el hash solo con APTO, o con APTO con condición y todas cerradas. */
+export function puertaDespliegue({ root, hash }) {
+  const corto = String(hash ?? '');
+  const dir = path.join(root, 'dictamenes');
+  const cand = fs.existsSync(dir) ? fs.readdirSync(dir).filter((x) => /^DICTAMEN-[0-9a-f]+\.json$/i.test(x)) : [];
+  const f = cand.find((x) => { const h = x.slice(9, -5); return h.startsWith(corto) || corto.startsWith(h); });
+  if (!f) return { abierta: false, motivo: `${corto} no tiene dictamen: no se despliega.` };
+  const d = leerJson(path.join(dir, f), null);
+  if (d.veredicto === 'NO-APTO') return { abierta: false, motivo: `${corto}: NO APTO (${d.por}).`, dictamen: d };
+  const abiertas = d.condiciones.filter((c) => c.abierta);
+  if (abiertas.length) return { abierta: false, motivo: `${corto}: ${abiertas.length} condición(es) abiertas: ${abiertas.map((c) => `${c.n}. ${c.texto}`).join(' · ')}`, dictamen: d };
+  return { abierta: true, motivo: `${corto}: ${d.veredicto} de ${d.por}.`, dictamen: d };
+}
+
+// ---------- E2 · vigía de las e2e ----------
+
+export const PATRONES_CAIDA = [/ERR_CONNECTION_REFUSED/, /Could not reach Cloud Firestore backend/i, /ECONNREFUSED/, /net::ERR_CONNECTION_RESET/];
+
+/** ¿Hay una ráfaga de caídas (umbral en una ventana de líneas)? Devuelve la línea de corte o null. */
+export function rafagaDeCaidas(lineas, { umbral = 5, ventana = 50 } = {}) {
+  const hits = [];
+  for (let i = 0; i < lineas.length; i++) {
+    if (!PATRONES_CAIDA.some((p) => p.test(lineas[i]))) continue;
+    hits.push(i);
+    while (hits.length && i - hits[0] >= ventana) hits.shift();
+    if (hits.length >= umbral) return { linea: i + 1, caidas: hits.length, muestra: lineas[i].slice(0, 200) };
+  }
+  return null;
+}
+
+const META_CMD = /([()\][%!^"`<>&|;, *?])/g;
+
+/**
+ * Un argumento para cmd.exe: entre comillas, con las comillas y las barras finales dobladas y los metacaracteres con ^.
+ * Con `doble`, los ^ se doblan: un shim .cmd o .bat vuelve a leer la línea al expandir %* (o %1) y se come otra capa.
+ */
+export function escaparCmd(arg, doble = false) {
+  const s = String(arg).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, '$1$1');
+  const una = `"${s}"`.replace(META_CMD, '^$1');
+  return doble ? una.replace(META_CMD, '^$1') : una;
+}
+
+/**
+ * La ruta completa de una orden en Windows, como hace cmd.exe: si no trae carpeta, se busca en el PATH; si no trae
+ * una extensión de PATHEXT, se prueban todas. Sin el directorio de trabajo (que no se cuele un npx.cmd plantado).
+ * Devuelve null si no la encuentra.
+ */
+const esFichero = (f) => {
+  try {
+    return fs.statSync(f).isFile();
+  } catch {
+    return false;
+  }
+};
+
+export function resolverOrden(orden, { env = process.env, existe = esFichero } = {}) {
+  const pathext = String(env.PATHEXT || env.Pathext || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean).map((e) => e.toLowerCase());
+  const conExt = pathext.includes(path.extname(orden).toLowerCase());
+  const candidatas = (base) => (conExt ? [base] : []).concat(pathext.map((e) => base + e));
+  const carpetas = /[\\/]/.test(orden) ? [''] : String(env.PATH || env.Path || '').split(';').filter(Boolean);
+  for (const c of carpetas) for (const f of candidatas(c ? path.join(c, orden) : orden)) if (existe(f)) return path.resolve(f);
+  return null;
+}
+
+/**
+ * Cómo lanzar la orden sin shell (lo mismo que cross-spawn). En Windows se resuelve antes con PATH y PATHEXT: un .exe
+ * va directo y un .cmd o .bat (npm, npx…) por cmd.exe /d /s /c con su RUTA COMPLETA (si no, el %~dp0 del shim apunta
+ * al directorio de trabajo) y los argumentos con el escape doblado (el %* del shim vuelve a leer la línea).
+ */
+export function lanzamiento(cola, plataforma = process.platform, { env = process.env, existe } = {}) {
+  const [orden, ...resto] = cola;
+  if (plataforma !== 'win32') return [orden, resto, { shell: false }];
+  const ruta = resolverOrden(orden, { env, ...(existe ? { existe } : {}) }) ?? orden;
+  if (/\.(cmd|bat)$/i.test(ruta)) {
+    const linea = [ruta.replace(META_CMD, '^$1'), ...resto.map((a) => escaparCmd(a, true))].join(' ');
+    return [env.ComSpec || env.COMSPEC || 'cmd.exe', ['/d', '/s', '/c', `"${linea}"`], { windowsVerbatimArguments: true }];
+  }
+  return [ruta, resto, { shell: false }];
+}
+
+/** Lanza la pasada y la corta en cuanto hay ráfaga: código 2, «INVÁLIDA», en vez de cientos de fallos falsos. */
+export function vigilarPasada({ cola, umbral, ventana, salida = process.stdout }) {
+  return new Promise((resolve) => {
+    if (!cola.length) throw new EquipoError('Falta el comando tras «--».', 'The command after «--» is missing.');
+    // Sin shell (DEP0190: con shell, Node junta los argumentos sin escaparlos y se rompen o se inyectan). En Windows, un
+    // .cmd o .bat va por cmd.exe con cada argumento escapado (revisión cruzada de la 0.15, MEDIA-1).
+    const [orden, argumentos, opciones] = lanzamiento(cola);
+    const p = spawn(orden, argumentos, { stdio: ['ignore', 'pipe', 'pipe'], ...opciones });
+    let hecho = false;
+    const terminar = (r) => {
+      if (!hecho) (hecho = true), resolve(r);
+    };
+    // Si la orden no existe (ENOENT) o no se puede lanzar, salida limpia con un mensaje, no una traza sin manejar.
+    p.on('error', (e) => {
+      salida.write(`wassup vigia: no se puede lanzar «${cola[0]}»: ${e.code ?? e.message}\n`);
+      terminar({ codigo: 127, invalida: null, error: e.code ?? e.message });
+    });
+    const lineas = [];
+    let invalida = null;
+    const ver = (buf) => {
+      salida.write(buf);
+      for (const l of String(buf).split('\n')) lineas.push(l);
+      if (!invalida) {
+        invalida = rafagaDeCaidas(lineas, { umbral, ventana });
+        if (invalida) p.kill('SIGTERM');
+      }
+    };
+    p.stdout.on('data', ver);
+    p.stderr.on('data', ver);
+    p.on('close', (code) => terminar(invalida ? { codigo: 2, invalida } : { codigo: code ?? 1, invalida: null }));
+  });
+}
+
+// ---------- F6 · normas solo con la frase de la persona responsable ----------
+
+const RELAJA = /\b(norma|regla|ordenanza)s?\b[\s\S]{0,120}\b(relaj\w*|quit\w*|suprim\w*|ya no (hace falta|vale|aplica)|excepci\w*|saltar\w*|levant\w*|deja de aplicar)\b|\b(relaj\w*|quit\w*|suprim\w*|salt\w*|levant\w*|ya no hace falta|excepci\w*)\b[\s\S]{0,40}\b(la|las|el|los|esa|esta)? ?(norma|regla|ordenanza)s?\b|\b(relax\w*|drop\w*|waive\w*|lift\w*|exception)\b[\s\S]{0,120}\b(rule|norm|policy)s?\b/i;
+const FRASE_CITADA = /frase\s*:\s*«[^»]{3,}»\s*\(\s*\d{4}-\d{2}-\d{2}[^)]*\)/i;
+
+/**
+ * F6: un mensaje que relaja una norma tiene que llevar la frase literal de la persona responsable, citada y
+ * fechada: «Frase: «…» (AAAA-MM-DD, ventana …)». Sin ella, send lo rechaza. Un par no relaja normas por mensaje.
+ */
+export function comprobarNorma(texto) {
+  // Sin tildes para buscar («quítala», «excepción»); la frase citada se busca en el texto tal cual.
+  const plano = String(texto ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  if (!RELAJA.test(plano)) return { ok: true };
+  if (FRASE_CITADA.test(String(texto))) return { ok: true, citada: true };
+  return { ok: false, motivo: 'El mensaje relaja una norma y no trae la frase de la persona responsable citada y fechada («Frase: «…» (AAAA-MM-DD, ventana …)»). Un cambio de norma no se hace por mensaje entre sesiones.' };
+}
+
+// ---------- 0.16 · W-03 · autorizaciones de oídas ----------
+
+const AUTORIZA = /\b(ya (lo |te |le |os )?ha (autorizado|aprobado|dado (el |su )?(ok|si|visto bueno|permiso))|(tienes|tenemos|teneis) (su|el) (ok|si|permiso|visto bueno)|te (lo )?autoriza|lo ha aprobado|already (approved|authori[sz]ed)|(gave|has given) (the|her|his|their) (ok|approval|go-ahead)|you have (her|his|their) (ok|approval))\b|\bha puesto (el|un) «?!/i;
+const LINEA_AUTORIZACION = /^\s*(autorizaci[oó]n|authori[sz]ation)\s*:/im;
+
+/**
+ * W-03 (0.16): un mensaje que da por hecha la autorización de la persona responsable («ya lo ha aprobado», «ha puesto
+ * el !») tiene que decir de dónde sale: «Autorización: la vi yo en mi ventana» o «Autorización: me lo dicen». Lo
+ * segundo NUNCA sustituye a lo primero: quien actúa la tiene que ver en SU ventana. Sin esa línea, send avisa.
+ */
+export function autorizacionDeOidas(texto) {
+  const t = String(texto ?? '');
+  const plano = t.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  return AUTORIZA.test(plano) && !LINEA_AUTORIZACION.test(t);
+}
+
+// ---------- 0.16 · W-E1 · W-04 · orden de QA con su paquete ----------
+
+const ORDEN_QA = /\b(re-?qa|qa)\b/i;
+const VERBO_ORDEN = /\b(haz(le|la)?|pasa(le)?|te toca|encargo|orden|asign\w*|please run|run|do)\b/i;
+
+/** W-E1: ¿parece una orden de QA sin paquete (ni ruta con sha256 de 64 caracteres)? Solo avisa. */
+export function pareceOrdenQa(texto) {
+  const t = String(texto ?? '');
+  return ORDEN_QA.test(t) && VERBO_ORDEN.test(t) && !/\b[0-9a-f]{64}\b/i.test(t);
+}
+
+/** W-E1·W-04: comprueba el paquete (existe y su sha256 es el dicho) y da la línea que va en el mensaje. */
+export function lineaPaquete(fichero, sha) {
+  const f = path.resolve(String(fichero));
+  if (!fs.existsSync(f)) throw new WassupError(`--qa: no existe ${f}. Deja antes el paquete en la carpeta compartida.`, `--qa: ${f} does not exist. Put the package in the shared folder first.`);
+  if (!sha || !/^[0-9a-f]{64}$/i.test(String(sha))) throw new WassupError('--qa necesita --sha256 (64 caracteres hexadecimales).', '--qa needs --sha256 (64 hex characters).');
+  const real = sha256Fichero(f);
+  if (real !== String(sha).toLowerCase()) throw new WassupError(`--qa: el sha256 de ${path.basename(f)} es ${real}, no el que dices. No se manda.`, `--qa: the sha256 of ${path.basename(f)} is ${real}, not the one given. Not sent.`);
+  return `Paquete: ${f} · sha256 ${real}`;
+}
+
+// ---------- F5 · acuse ----------
+
+/**
+ * F5: el acuse de recibo es automático (unread --acusar lo marca leído y lo apunta). El acuse ESCRITO, de una
+ * línea con el plan, solo cuando el mensaje cambia el encargo: lo pide «Acuse», un URGENTE o un cambio de orden.
+ */
+export function pideAcuseEscrito(texto) {
+  const t = String(texto ?? '');
+  if (/\bsin acuse\b/i.test(t)) return false;
+  return /\bacuse\b|\bURGENTE\b|\bBLOQUEANTE\b|antes que|por delante|deja (los?|las?|el|la)\b|para (y|ya)\b|cambia(r)? (de )?(tarea|prioridad|orden)/i.test(t);
+}
+
+// ---------- punto 7 · veto rápido del senado ----------
+
+/**
+ * Veto rápido (punto 7 de la mantenedora de las pruebas, senado 19-10): si una propuesta queda en EMPATE, o pasan
+ * 2 rondas sin mayoría clara (más de la mitad de los votos emitidos a favor o en contra), la votación se suspende y
+ * se escala a la persona responsable con un resumen, en vez de seguir gastando rondas.
+ */
+export function estadoVotacion({ ronda = 1, si = 0, no = 0, matiz = 0, rondasMax = 2 }) {
+  const total = Number(si) + Number(no) + Number(matiz);
+  const mayoria = (n) => n * 2 > total;
+  if (total && mayoria(Number(si) + Number(matiz))) return { estado: 'aprobada', escalar: false };
+  if (total && mayoria(Number(no))) return { estado: 'rechazada', escalar: false };
+  const empate = total > 0 && Number(si) + Number(matiz) === Number(no);
+  if (empate || Number(ronda) >= rondasMax)
+    return { estado: 'suspendida', escalar: true, motivo: empate ? 'empate' : `${ronda} rondas sin mayoría clara` };
+  return { estado: 'abierta', escalar: false };
+}
+
+export function resumenParaEscalar({ propuesta, si, no, matiz, motivo, argumentos = [] }) {
+  return [`Votación SUSPENDIDA (${motivo}): «${propuesta}».`, `Votos: ${si} sí · ${no} no · ${matiz} matiz.`, ...argumentos.map((x) => `- ${x}`), 'Decide tú: sí, no o con qué matiz.'].join('\n');
+}
+
+// ---------- órdenes (las llama wassup.mjs) ----------
+
+export const ORDENES_EQUIPO = new Set(['senado', 'codigo', 'alias', 'relevo', 'recordatorio', 'frase', 'entrega', 'bundle', 'vigente', 'cola', 'reserva', 'pausa', 'dictamen', 'vigia']);
+const SIN_ROOT = new Set(['entrega', 'vigia', 'senado']);
+
+export const AYUDA_EQUIPO = `Equipo (senado 19-10, 0.15):
+  codigo       --root <shared> --prefijo L                                   L1: next code [L-0001] (shared counter)
+  alias        --root <shared> [--set <name> --ref <ref> [--maquina m] [--estado viva|relevada] [--otro <alias>]]
+               [--relevar <name> --ref-nueva <ref>] [--resolver <name|ref>] [--json]      F4·L3: current name of each session
+  relevo       --root <shared> plan | umbral | cerrar --tty /dev/ttysNNN [--simular]  L2: turn order; 0.16: ONE hand-over threshold (relevo.umbralContexto); closing a window needs relevo.cerrarVentana
+  relevo       --root <shared> --me <me> autorrelevo [--tarea <scheduled task> | --guion <script> [--guion-args "-Pid {pid}"]] [--plataforma mac|linux|windows] [--probado [YYYY-MM-DD]]] [--json]
+               0.18: every session has its self-hand-over scheduled AND dry-run tested; without --tarea/--guion: who is missing it (exit 1);
+               0.18: --probado checks that the task (launchctl print · systemctl --user cat · schtasks /query) or the script exists here
+  relevo       --root <shared> --me <me> lanzar --retomar <retomar.md> [--pid <session PID>] [--de-verdad] [--json]   0.18: checks first (self-hand-over
+               tested, retomar ≤ 20 min, nothing unread, no long process tied to the session: gcloud, ssh, npm… · relevo.procesosLargos)
+               and launches the platform's scheduled task (launchd · systemd --user · schtasks) or runs the registered --guion as a direct child of
+               the session with the session PID (script that must find its claude by its ancestors; --pid if it cannot be found);
+               dry by default · exit 1 = refused or NOT launched (task missing, command failed)
+  recordatorio --root <shared> --me <me> add --hora "YYYY-MM-DD HH:MM" --texto "…" | pendientes | hecho --id N   P1
+  frase        --root <shared> --me <me> add --ventana <ref> --alcance "…" --texto "…" | vigentes --ventana <ref>    P2
+  entrega      --repo <dir> --base <a> --nuevo <b> [--sustituye <x>] [--comprobado "24/24" | --segun-subagente "…"]  C2·P5
+  bundle       crear --repo <dir> (--rango <base>..<rama> | --completo --rama <r>) --destino <dir> [--root <shared> --por <me>]   C1 (local, verify, sha, copy);
+               0.16 W-C6: prints the base the receiver needs; importar checks it first and names the missing one
+  bundle       importar --fichero <f> --sha256 <s> --repo <dir> --rama <r> [--worktree <dir>] [--node-modules <dir>]   E6
+  vigente      --root <shared> [set --rama r --hash h --sha256 s --fichero f --por me] [--rama r] [--json]   F1: VIGENTE.md
+  cola         --root <shared> --me <me> add --texto "…" | ver | tomar --id N [--confirmo]   F2: OLD after 48 h
+  reserva      --root <shared> --me <me> tomar --recurso puerto:9350 [--horas 2] [--tarea "…"] [--pid N] | soltar --recurso r | ver   F3
+               | liberar --recurso r [--confirmo]   0.16 W-C5: stops ONLY the process of your reservation (same PID and folder), then releases it
+  pausa        --root <shared> --me <me> --motivo "…" [--a-medias "…"] [--repo <dir>] | --reanudar   C6
+  dictamen     --root <shared> --por <me> --hash h --veredicto APTO|APTO-CON-CONDICION|NO-APTO [--condicion "…"]…
+               | --cerrar <n> --hash h | --puerta --hash h (exit 0 only if it may be deployed)   E1
+  senado       --propuesta "…" --ronda N --si a --no b [--matiz c]   punto 7: quick veto, a tie or 2 rounds without a clear
+               majority suspends the vote and prints the summary to escalate to the person in charge (exit 4)
+  vigia        [--umbral 5] [--ventana 50] -- <e2e command…>   E2: stops the run and exits 2 (INVALID) on a burst of outages
+  send         … [--qa <bundle> --sha256 <s>]   0.16 W-E1: a QA order carries its package (checked); W-03: a notice when an
+               authorisation is taken for granted without «Autorización: la vi yo en mi ventana | me lo dicen»
+  send         … [--codigo L] [--no-relaja]   L1 prefix · F6: relaxing a rule needs «Frase: «…» (YYYY-MM-DD, window …)» of the
+               person in charge; --no-relaja confirms a false positive (it is not a working rule) and sends with a notice
+  unread       … --acusar   F5: automatic acknowledgement; says which messages need a written one-line answer
+`;
+
+const salidaJson = (a, v) => (a.json ? (console.log(JSON.stringify(v, null, 2)), true) : false);
+
+/** Ejecuta una orden de equipo. Los errores salen como «wassup: …» con su código (3 = ocupado o viejo). */
+export async function ordenEquipo({ cmd, a, cola, lang = 'es' }) {
+  const es = lang === 'es';
+  try {
+    let root = a.root ? path.resolve(String(a.root)) : null;
+    if (!root && !SIN_ROOT.has(cmd) && !(cmd === 'bundle' && a._[1] !== 'vigente')) {
+      root = deducirRoot({ a }).root; // 0.17.1: WASSUP_ROOT, subiendo hasta wassup.json o junto a --relevos
+      if (root) a.root = root;
+      else if (!(cmd === 'bundle'))
+        throw new EquipoError(
+          'Falta --root <carpeta compartida> (o WASSUP_ROOT, o estar dentro de ella).',
+          '--root <shared folder> is required (or WASSUP_ROOT, or run it from inside that folder).',
+        );
+    }
+    const sub = a._[1];
+    const me = a.me ?? a.por;
+    const cfg = root ? leerJson(path.join(root, 'wassup.json'), {}) : {};
+    switch (cmd) {
+      case 'codigo': {
+        const r = siguienteCodigo({ root, prefijo: a.prefijo });
+        return salidaJson(a, r) || console.log(r.codigo);
+      }
+      case 'alias': {
+        if (a.set) return console.log(JSON.stringify(ponerAlias({ root, nombre: a.set, ref: a.ref, maquina: a.maquina, estado: a.estado ?? 'viva', otros: a.otro ? [String(a.otro)] : [] })));
+        if (a.relevar) return console.log(JSON.stringify(relevar({ root, nombre: a.relevar, refNueva: a['ref-nueva'], maquina: a.maquina })));
+        if (a.resolver) {
+          const r = resolverAlias(root, a.resolver);
+          if (!r) throw new EquipoError(`Nadie responde a «${a.resolver}».`, `Nobody answers to «${a.resolver}».`);
+          return salidaJson(a, r) || console.log(`${r.nombre} · ${r.ref} · ${r.estado}`);
+        }
+        const l = leerAlias(root).sesiones;
+        if (salidaJson(a, l)) return;
+        for (const [n, s] of Object.entries(l)) console.log(`${n} · ${s.ref || '—'} · ${s.estado}${s.maquina ? ` · ${s.maquina}` : ''}${s.otros?.length ? ` · también: ${s.otros.join(', ')}` : ''}`);
+        return;
+      }
+      case 'relevo': {
+        // 0.18 · norma de autorrelevo: apuntarlo (y ver a quién le falta) y lanzarlo tras comprobar.
+        if (sub === 'autorrelevo') {
+          if (a.tarea !== undefined || a.guion !== undefined) {
+            const d = apuntarAutorrelevo({ root, me, plataforma: a.plataforma && a.plataforma !== true ? a.plataforma : process.platform, tarea: a.tarea === true ? '' : a.tarea, guion: a.guion, guionArgs: a['guion-args'], probado: a.probado });
+            if (salidaJson(a, d)) return;
+            if (process.platform === 'win32') for (const x of avisosRutaWindows(root)) console.error(`aviso · ${es ? x.es : x.en}`);
+            return console.log(`ok · ${d.sesion} · ${d.plataforma} · ${d.tarea ?? d.guion} · ${d.probado ? (es ? `probado en seco ${d.probado}` : `dry-run tested ${d.probado}`) : es ? 'SIN PROBAR: pruébalo en seco y vuelve con --probado' : 'NOT TESTED: dry-run it and come back with --probado'}`);
+          }
+          const sesiones = leerJson(path.join(root, 'wassup.json'), {}).sessions ?? [];
+          const l = estadoAutorrelevo({ root, sesiones: me ? [me] : sesiones });
+          if (salidaJson(a, l)) return;
+          for (const x of l) console.log(`${x.sesion} · ${x.estado}${x.tarea ? ` · ${x.plataforma} · ${x.tarea}` : ''}${x.probado ? ` · ${x.probado}` : ''}`);
+          console.log(textoAutorrelevo(l, es));
+          if (l.some((x) => x.estado !== 'ok')) process.exitCode = 1;
+          return;
+        }
+        if (sub === 'lanzar') {
+          const sesionPid = a.pid !== undefined && a.pid !== true ? Number(a.pid) : null;
+          if (a.pid !== undefined && !(Number.isInteger(sesionPid) && sesionPid > 0)) throw new EquipoError('--pid: el PID (número entero) del proceso de la sesión.', '--pid: the PID (integer) of the session process.');
+          const r = comprobarRelevo({ root, me, retomar: a.retomar && a.retomar !== true ? path.resolve(String(a.retomar)) : a.retomar, sesionPid });
+          if (salidaJson(a, { ...r, deVerdad: !!a['de-verdad'] })) {
+            if (!r.ok) process.exitCode = 1;
+            return;
+          }
+          for (const x of r.avisos) console.error(`aviso · ${es ? x.es : x.en}`);
+          if (!r.ok) {
+            for (const x of r.motivos) console.log(`NO · ${es ? x.es : x.en}`);
+            process.exitCode = 1;
+            return console.log(es ? 'No me relevo: arregla lo de arriba (acaba o deja escrita la tarea, guarda y vuelve a lanzarlo).' : 'Not handing over: fix the above (finish or write down the task, save and run it again).');
+          }
+          if (!a['de-verdad']) return console.log(`${es ? 'SECO · todo listo; lanzaría' : 'DRY · all set; would launch'}: ${r.orden.join(' ')} · ${es ? 'para lanzarlo: --de-verdad' : 'to launch it: --de-verdad'}`);
+          // 0.18: se lanza y se MIRA cómo vuelve la orden; «lanzado» solo si salió con 0.
+          const lz = lanzarOrden({ orden: r.orden });
+          if (!lz.ok) {
+            process.exitCode = 1;
+            return console.log(`${es ? 'NO lanzado' : 'NOT launched'}: ${r.orden.join(' ')} · ${lz.status == null ? (es ? 'no se pudo ejecutar' : 'could not run') : `${es ? 'salida' : 'exit'} ${lz.status}`}${lz.salida ? ` · ${lz.salida.replace(/\s+/g, ' ')}` : ''} · ${es ? 'la sesión sigue en pie: no te has relevado' : 'the session is still running: no hand-over happened'}`);
+          }
+          return console.log(`${es ? 'lanzado el autorrelevo' : 'self-hand-over launched'}: ${r.orden.join(' ')} · ${es ? 'la sesión nueva cierra esta (si relevo.cerrarVentana lo permite) y avisa «retomado»' : 'the new session closes this one (if relevo.cerrarVentana allows it) and says «retomado»'}`);
+        }
+        if (sub === 'cerrar') {
+          const r = cerrarVentana({ tty: a.tty, config: cfg, ejecutar: !a.simular });
+          if (r.aviso) console.error(`aviso · ${r.aviso}`);
+          return console.log(r.cerrada ? 'ok · ventana cerrada' : r.guion ? 'simulado · no se cierra nada' : 'sin cerrar');
+        }
+        if (sub === 'umbral') {
+          if (salidaJson(a, { umbralContexto: umbralRelevo(cfg) })) return;
+          return console.log(textoUmbral(cfg, cfg.lang !== 'en'));
+        }
+        const p = planRelevo({ root, config: cfg });
+        if (salidaJson(a, p)) return;
+        console.log(textoUmbral(cfg, cfg.lang !== 'en'));
+        for (const x of p) console.log(`${x.turno}. ${x.nombre} · ${x.estado}${x.lanzador ? ` · ${x.lanzador}` : ''}`);
+        return;
+      }
+      case 'recordatorio': {
+        if (sub === 'add') return console.log(JSON.stringify(nuevoRecordatorio({ root, me, hora: a.hora, texto: a.texto })));
+        if (sub === 'hecho') return console.log(JSON.stringify(recordatorioHecho({ root, me, id: a.id })));
+        const r = recordatoriosPendientes({ root, me });
+        if (salidaJson(a, r)) return;
+        for (const x of r.futuros) console.log(`programar · #${x.id} · ${x.hora} · ${x.texto}`);
+        for (const x of r.pasados) console.log(`PASADO SIN HACER · #${x.id} · ${x.hora} · ${x.texto}`);
+        if (!r.futuros.length && !r.pasados.length) console.log(es ? 'Sin recordatorios pendientes.' : 'No pending reminders.');
+        return;
+      }
+      case 'frase': {
+        if (sub === 'add') return console.log(JSON.stringify(apuntarFrase({ root, me, ventana: a.ventana, alcance: a.alcance, texto: a.texto })));
+        const r = frasesVigentes({ root, me, ventana: a.ventana });
+        if (salidaJson(a, r)) return;
+        for (const x of r.vigentes) console.log(`vale · ${x.hora} · ${x.alcance} · «${x.texto}»`);
+        if (r.caducadas.length) console.log(es ? `${r.caducadas.length} frase(s) de otras ventanas: CADUCADAS (hay que volver a pedirlas aquí).` : `${r.caducadas.length} phrase(s) from other windows: EXPIRED (ask again here).`);
+        return;
+      }
+      case 'entrega': {
+        const r = avisoEntrega({ repo: a.repo ?? '.', base: a.base, nuevo: a.nuevo, sustituye: a.sustituye, comprobado: a.comprobado, segunSubagente: a['segun-subagente'], bundle: a.bundle, sha: a.sha256 });
+        return salidaJson(a, r) || console.log(r.texto);
+      }
+      case 'bundle': {
+        if (sub === 'crear') {
+          const r = crearBundle({ repo: a.repo ?? '.', rango: a.rango, rama: a.rama, completo: !!a.completo, destino: a.destino, nombre: a.nombre, root, por: a.por });
+          return salidaJson(a, r) || console.log(`ok · ${r.fichero}\nsha256 ${r.sha256}\n${necesitaTexto(r.necesita)}${r.vigente ? '\nVIGENTE.md al día' : ''}`);
+        }
+        if (sub === 'importar') {
+          const r = importarBundle({ fichero: a.fichero, sha256: a.sha256, repo: a.repo ?? '.', rama: a.rama, worktree: a.worktree, nodeModules: a['node-modules'] });
+          return salidaJson(a, r) || console.log(`ok · ${r.ref} = ${r.hash}${r.worktree ? ` · worktree ${r.worktree}` : ''}${r.nodeModules ? ' · node_modules enlazado' : ''}`);
+        }
+        throw new EquipoError('bundle crear | importar.', 'bundle crear | importar.');
+      }
+      case 'vigente': {
+        if (sub === 'set') return console.log(JSON.stringify(ponerVigente({ root, rama: a.rama, hash: a.hash, sha256: a.sha256, fichero: a.fichero, por: a.por ?? a.me })));
+        if (a.rama) {
+          const v = vigenteDe({ root, rama: a.rama });
+          if (!v) throw new EquipoError(`La rama ${a.rama} no tiene bundle vigente.`, `Branch ${a.rama} has no current bundle.`);
+          return salidaJson(a, v) || console.log(`${v.rama} · ${v.hash} · ${v.sha256 ?? '—'} · ${v.fichero ?? '—'} · ${v.por} · ${v.desde}`);
+        }
+        const f = path.join(root, 'VIGENTE.md');
+        return console.log(fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : es ? 'Sin VIGENTE.md todavía.' : 'No VIGENTE.md yet.');
+      }
+      case 'cola': {
+        if (sub === 'add') return console.log(JSON.stringify(encolar({ root, por: me, texto: a.texto })));
+        if (sub === 'tomar') return console.log(JSON.stringify(tomarDeCola({ root, por: me, id: a.id, confirmo: !!a.confirmo })));
+        const l = verCola({ root });
+        if (salidaJson(a, l)) return;
+        for (const e of l) console.log(`#${e.id} · ${e.vieja ? 'VIEJO' : e.estado} · ${e.creado.slice(0, 16)} · ${e.por} · ${e.texto}`);
+        return;
+      }
+      case 'reserva': {
+        if (sub === 'tomar') return console.log(JSON.stringify(reservar({ root, me, recurso: a.recurso, horas: a.horas ?? 2, tarea: a.tarea, pid: a.pid })));
+        if (sub === 'liberar') return console.log(JSON.stringify(liberarReserva({ root, me, recurso: a.recurso, confirmo: !!a.confirmo })));
+        if (sub === 'soltar') return console.log(JSON.stringify(soltarReserva({ root, me, recurso: a.recurso })));
+        const l = verReservas({ root });
+        if (salidaJson(a, l)) return;
+        for (const x of l) console.log(`${x.recurso} · ${x.dueno} · hasta ${x.caduca}${x.caducada ? ' (caducada)' : ''}${x.pid ? ` · pid ${x.pid}` : ''}${x.tarea ? ` · ${x.tarea}` : ''}`);
+        return;
+      }
+      case 'pausa': {
+        if (a.reanudar) {
+          const r = reanudar({ root, me });
+          return console.log(r.habia ? r.texto : es ? 'No había nada en pausa.' : 'Nothing was paused.');
+        }
+        const r = pausar({ root, me, motivo: a.motivo, repo: a.repo, aMedias: a['a-medias'] });
+        if (r.sinCommit) console.error(es ? `aviso · ${r.sinCommit} cambio(s) sin commit: haz un commit WIP antes de cambiar de tarea.` : `notice · ${r.sinCommit} uncommitted change(s): make a WIP commit before switching.`);
+        return console.log(`ok · ${r.fichero}`);
+      }
+      case 'dictamen': {
+        if (a.puerta) {
+          const r = puertaDespliegue({ root, hash: a.hash });
+          console.log(`${r.abierta ? 'SE PUEDE DESPLEGAR' : 'NO SE DESPLIEGA'} · ${r.motivo}`);
+          if (!r.abierta) process.exitCode = 1;
+          return;
+        }
+        if (a.cerrar) return console.log(JSON.stringify(cerrarCondicion({ root, hash: a.hash, n: a.cerrar, por: me })));
+        const condiciones = [a.condicion].flat().filter((x) => x && x !== true).map(String);
+        const r = darDictamen({ root, por: me, hash: a.hash, veredicto: a.veredicto, porcentaje: a.porcentaje, condiciones });
+        return console.log(`ok · DICTAMEN-${r.hash}.json · ${r.veredicto}${r.condiciones.length ? ` · ${r.condiciones.length} condición(es)` : ''}`);
+      }
+      case 'senado': {
+        const v = estadoVotacion({ ronda: a.ronda ?? 1, si: a.si ?? 0, no: a.no ?? 0, matiz: a.matiz ?? 0 });
+        if (!v.escalar) return console.log(v.estado);
+        console.log(resumenParaEscalar({ propuesta: a.propuesta ?? '(sin título)', si: a.si ?? 0, no: a.no ?? 0, matiz: a.matiz ?? 0, motivo: v.motivo }));
+        process.exitCode = 4;
+        return;
+      }
+      case 'vigia': {
+        const r = await vigilarPasada({ cola, umbral: Number(a.umbral ?? 5), ventana: Number(a.ventana ?? 50) });
+        if (r.invalida) console.error(es ? `\nPASADA INVÁLIDA · ${r.invalida.caidas} caídas del emulador o del servidor (línea ${r.invalida.linea}): no cuenta para ningún dictamen.` : `\nINVALID RUN · ${r.invalida.caidas} emulator or server outages (line ${r.invalida.linea}): it does not count for any verdict.`);
+        process.exitCode = r.codigo;
+        return;
+      }
+    }
+  } catch (e) {
+    if (!(e instanceof EquipoError)) throw e;
+    console.error(`wassup: ${es ? e.es : e.en}`);
+    process.exitCode = e.code;
+  }
+}
+
 async function main(argv) {
   const corte = argv.indexOf('--');
   const cola = corte >= 0 ? argv.slice(corte + 1) : [];
   if (corte >= 0) argv = argv.slice(0, corte);
   const a = args(argv);
   const cmd = a._[0];
-  const root = a.root ? path.resolve(String(a.root)) : null;
+  let root = a.root ? path.resolve(String(a.root)) : null;
   const ext = await cargarCompleta();
-  const ayuda = HELP + (ext?.AYUDA ?? '');
+  const ayuda = HELP + AYUDA_EQUIPO + (ext?.AYUDA ?? '');
   if (a.version || cmd === 'version') return console.log(VERSION);
   if (!cmd || cmd === 'help' || a.help) return console.log(ayuda);
   if (cmd === 'barrer' || cmd === 'sweep') {
@@ -2188,7 +3663,20 @@ async function main(argv) {
         : es ? `NO COINCIDE · ${r.distintos.length} distintos, ${r.faltan.length} faltan, ${r.nuevos.length} nuevos · HUELLAS.txt no se ha tocado (para volver a sellar: --sellar)` : `MISMATCH · ${r.distintos.length} changed, ${r.faltan.length} missing, ${r.nuevos.length} new · HUELLAS.txt untouched (to seal again: --sellar)`,
     );
   }
-  if (!root) throw new WassupError('Falta --root <carpeta compartida>.', '--root <shared folder> is required.');
+  // 0.15 (senado del 19-10): las órdenes de equipo, en su módulo.
+  if (ORDENES_EQUIPO.has(cmd)) return ordenEquipo({ cmd, a, cola, lang: a.lang ?? idiomaDeSalida(argv) });
+  // 0.17.1: sin --root se deduce (WASSUP_ROOT, subiendo hasta wassup.json o junto a --relevos); init nunca adivina.
+  // 0.18: alguna orden de la Completa no necesita la carpeta compartida (exportar --basica).
+  if (!root && ext?.SIN_ROOT?.has(cmd) && Object.hasOwn(ext.comandos ?? {}, cmd)) return ext.comandos[cmd]({ a, root: null, cola, argv });
+  if (!root && cmd !== 'init') {
+    root = deducirRoot({ a }).root;
+    if (root) a.root = root;
+  }
+  if (!root)
+    throw new WassupError(
+      'Falta --root <carpeta compartida> (o WASSUP_ROOT, o estar dentro de ella).',
+      '--root <shared folder> is required (or WASSUP_ROOT, or run it from inside that folder).',
+    );
   if (ext?.comandos && Object.hasOwn(ext.comandos, cmd)) return ext.comandos[cmd]({ a, root, cola, argv });
   if (['awake', 'lock', 'unlock', 'run', 'turno', 'vigilar'].includes(cmd)) soloCompleta(ext, cmd);
   switch (cmd) {
@@ -2225,7 +3713,21 @@ async function main(argv) {
     }
     case 'send': {
       const body = a['body-file'] ? fs.readFileSync(String(a['body-file']), 'utf8') : a.body;
-      const r = send({ root, from: a.from, to: a.to, subject: a.subject, body, expect: a.expect, commit: a.commit, re: a.re, campoCuerpo: a['body-file'] ? '--body-file' : '--body', comprobarPrueba: true });
+      // L1: --codigo L antepone el siguiente [L-0001] del contador compartido.
+      const subject = a.codigo ? `${siguienteCodigo({ root, prefijo: a.codigo }).codigo} ${a.subject ?? ''}`.trim() : a.subject;
+      // F4·L3: un alias o una ref antigua se manda al nombre vigente de la sesión.
+      const cfgS = loadConfig(root);
+      const to = String(a.to ?? '').split(',').map((x) => x.trim()).filter(Boolean).map((x) => (cfgS.sessions.includes(x.toLowerCase()) || ALL.has(x.toLowerCase()) ? x : (resolverAlias(root, x)?.nombre ?? x))).join(',');
+      const r = send({ root, from: a.from, to, subject, body, expect: a.expect, commit: a.commit, re: a.re, campoCuerpo: a['body-file'] ? '--body-file' : '--body', comprobarPrueba: true, noRelaja: !!a['no-relaja'], qa: a.qa, qaSha: a.sha256 });
+      const esS = loadConfig(root).lang === 'es';
+      if (r.avisoQa) console.error(esS ? 'aviso · W-E1: parece una orden de QA y no lleva el paquete (ruta y sha256). Usa --qa <bundle> --sha256 <s>.' : 'notice · W-E1: this looks like a QA order with no package (path and sha256). Use --qa <bundle> --sha256 <s>.');
+      if (r.avisoAutorizacion)
+        console.error(
+          esS
+            ? 'aviso · W-03: el mensaje da por hecha una autorización. Una que te cuentan no vale para actuar: quien actúa la tiene que ver en su ventana. Añade, en una línea APARTE que empiece por «Autorización:», «Autorización: la vi yo en mi ventana» o «Autorización: me lo dicen».'
+            : 'notice · W-03: the message takes an authorisation for granted. One you are told about is not enough to act on: whoever acts must see it in their own window. Add, on a SEPARATE line that starts with «Authorization:», «Authorization: I saw it in my window» or «Authorization: I was told».',
+        );
+      if (r.avisoNorma) console.error(loadConfig(root).lang === 'es' ? 'aviso · F6: confirmado con --no-relaja que no relaja una norma de trabajo' : 'notice · F6: confirmed with --no-relaja that it does not relax a working rule');
       const t = loadConfig(root).t;
       imprimirAvisos(r.avisos, loadConfig(root).lang === 'es');
       if (r.avisoPrueba)
@@ -2252,6 +3754,14 @@ async function main(argv) {
       const marca = (m) => (m.decision ? (cfg.lang === 'es' ? '⚑ DECISIÓN · ' : '⚑ DECISION · ') : '');
       if (a.resumen || a.summary) {
         for (const u of r) for (const m of u.messages) console.log(`${marca(m)}${u.from}#${m.n} · ${m.date} · ${m.subject}`);
+        return;
+      }
+      if (a.acusar) {
+        // F5: acuse automático (queda leído); el escrito, solo si el mensaje cambia el encargo.
+        for (const u of r)
+          for (const m of u.messages)
+            console.log(`${marca(m)}${u.from}#${m.n} · ${m.subject} · ${pideAcuseEscrito(`${m.subject}\n${m.body ?? ''}\n${m.expect ?? ''}`) ? (cfg.lang === 'es' ? 'ACUSE ESCRITO (cambia el encargo)' : 'WRITTEN ACK (the task changes)') : cfg.lang === 'es' ? 'acusado solo' : 'acknowledged automatically'}`);
+        ack({ root, me: a.me, all: true });
         return;
       }
       for (const u of r) {
@@ -2300,6 +3810,11 @@ async function main(argv) {
       const vs = new Set(r.map((s) => s.version ?? '≤0.11'));
       if (vs.size > 1) console.error(es ? `aviso · versiones distintas en esta carpeta: ${[...vs].join(', ')} · los cerrojos y avisos solo valen si todas tienen la misma` : `notice · different versions in this folder: ${[...vs].join(', ')} · locks and notices only work if all have the same one`);
       imprimirAvisos(r.flatMap((s) => s.avisos ?? []), es);
+      console.log(textoUmbral(cfg, es));
+      // 0.18: norma de autorrelevo: a quién le falta (programado y probado en seco).
+      console.log(textoAutorrelevo(estadoAutorrelevo({ root, sesiones: cfg.sessions }), es));
+      // 0.16 (W-A1·W-02): a quién se escribe hoy: el nombre y la ref vigentes de alias.json (no los del retomar).
+      for (const [n, x] of Object.entries(leerAlias(root).sesiones)) if (x.estado === 'viva') console.log(`${es ? 'vigente' : 'current'} ${n} → ${x.ref || '?'}${x.maquina ? ` · ${x.maquina}` : ''} · ${es ? 'desde' : 'since'} ${x.desde}`);
       for (const l of ext ? ext.locks({ root }) : []) console.log(`${es ? 'cerrojo' : 'lock'} ${l.recurso}: ${l.sesion ?? '?'}${l.tarea ? ` (${l.tarea})` : ''} · ${l.ts ?? ''}`);
       console.log(
         cfg.lang === 'es'
@@ -2431,10 +3946,27 @@ async function main(argv) {
       const tvH = textoVersiones(r.versiones ?? [], es);
       if (tvH) console.error(`aviso · ${tvH}`);
       for (const x of r.avisosNuevos ?? []) console.error(`${es ? 'aviso conocido (AVISOS.md)' : 'known warning (AVISOS.md)'} · ${x}`);
+      // 0.18: norma de autorrelevo. Solo si el equipo usa el relevo (umbral fijado), para no molestar a quien no.
+      const cfgH = loadConfig(root);
+      if (a.me && umbralRelevo(cfgH) != null) {
+        const ar = estadoAutorrelevo({ root, sesiones: [String(a.me)] })[0];
+        if (ar.estado !== 'ok') console.error(es ? `aviso · autorrelevo ${ar.estado}: prográmalo en esta máquina, pruébalo en seco, apúntalo («relevo autorrelevo --tarea … --probado») y avisa a la coordinadora` : `notice · self-hand-over ${ar.estado === 'falta' ? 'missing' : 'not tested'}: schedule it on this machine, dry-run it, register it («relevo autorrelevo --tarea … --probado») and tell the coordinator`);
+      }
       const origen = r.origenCarga?.length ? ` · ${es ? 'origen' : 'source'}: ${textoOrigen(r.origenCarga, es ? 'es' : 'en')}` : '';
       return console.log(
         `${r.estado}${sample}${r.motivos.length ? ` · ${r.motivos.join('; ')}` : ''} · RAM ${r.ram.disponibleGB ?? '?'} GB · load ${r.cpu.cargaPorNucleo}/core${origen} · repo ${r.repoNombre ?? ''} ${r.disco.repoLibreGB ?? '?'} GB · shared ${r.disco.compartidaLibreGB ?? '?'} GB · thermal ${r.termica.estado}${r.sent ? ` · sent #${r.sent}` : ''}`,
       );
+    }
+    case 'cuota': {
+      // 0.18: puerta de cuota común para crons, vigías y encargos. 0 = sigue · 3 = para.
+      if (a.puerta === undefined || a.puerta === true) throw new WassupError('Uso: cuota --root <carpeta> --puerta <tope %> [--nube] [--max-min 30] [--json]', 'Usage: cuota --root <folder> --puerta <limit %> [--nube] [--max-min 30] [--json]');
+      const cfgC = loadConfig(root);
+      const f = ficheroCuota(root, cfgC);
+      const registro = leerJson(f, null);
+      const r = puertaCuota({ registro, tope: a.puerta, nube: !!a.nube, maxMin: a['max-min'] && a['max-min'] !== true ? Number(a['max-min']) : CUOTA_MAX_MIN });
+      process.exitCode = r.sigue ? 0 : 3;
+      if (a.json) return console.log(JSON.stringify({ sigue: r.sigue, motivo: r.es, fichero: f, registro }, null, 2));
+      return console.log(cfgC.lang === 'es' ? r.es : r.en);
     }
     case 'assist': {
       const cfg = loadConfig(root);

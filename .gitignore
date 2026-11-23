@@ -5,3 +5,6 @@ node_modules/
 *.tmp
 .DS_Store
 Thumbs.db
+
+# 0.18: lista de bloqueo de la Básica (nombres de clientes, rutas personales, IPs): nunca se publica
+.wassup-bloqueo.txt

@@ -64,6 +64,10 @@ pequeños y legibles; nada está minificado ni se descarga:
 
 Ninguno lee credenciales ni secretos del entorno; salvo `despertar.mjs`, que busca una sesión en tus propias conversaciones, ninguno lee ficheros fuera de la carpeta elegida. Ver también [PRIVACY.md](https://github.com/LV-webstudio/wassup/blob/main/PRIVACY.md).
 
+### Wassup Timing (opcional, apagado por defecto)
+Una vista en vivo de las sesiones (estado, clase de actividad, subagentes, quién escribe a quién). Solo informa y solo necesita `node`. No se instala nada hasta que lo lanzas tú, y `--root` (ruta absoluta de la carpeta común) es obligatorio:
+`node <skill>/timing/instalar-hooks.mjs --root <común> --sesion <nombre> --maquina <equipo> --proyecto <ruta del proyecto>` (guarda copia de la configuración previa; `--quitar` quita solo sus entradas). El hook escribe en `<común>/timing/` solo una lista blanca de campos (sin textos, rutas, URLs ni comandos). Formatos: `timing/formatos/LATIDO.md` y `EVENTOS.md`.
+
 ## Qué no es
 Es una convención de trabajo, no una tecnología nueva. Si necesitas bloqueos de ficheros, un servidor de
 mensajes con búsqueda u orquestación automática, mira los servidores de correo entre agentes basados en MCP

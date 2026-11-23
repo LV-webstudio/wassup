@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wassup Timing · Panel de sesiones</title>
+<link rel="stylesheet" href="panel.css"></head>
+<body>
+<header><h1>Wassup Timing <span>panel de sesiones</span></h1><div id="reloj" aria-live="polite">cargando…</div></header>
+<main>
+<section id="sesiones" class="fila4" aria-label="Sesiones"></section>
+<section class="dos">
+<article class="tarjeta"><h2>Cuota de hoy</h2><div id="cuota-cifras" class="cifras"></div><div id="grafica" class="grafica"></div></article>
+<article class="tarjeta"><h2>Despliegues</h2><div id="despliegues"></div><h2 class="sub">Commits por repo</h2><div id="barras"></div></article>
+</section>
+<section class="tarjeta"><h2>Línea de tiempo del día</h2><div id="tiempo" class="grafica"></div><ul id="ultimos" class="ultimos"></ul></section>
+</main>
+<script src="../salida/panel.js"></script>
+<script src="panel.js"></script>
+</body></html>
