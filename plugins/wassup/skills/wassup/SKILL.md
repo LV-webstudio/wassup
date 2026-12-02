@@ -488,3 +488,11 @@ Keys: T toggles the table, R the network mode, F the fps.
 2. Read the other mailboxes and `STATUS-*.md` (what is new since your "Read up to").
 3. Summarise in a short table: session · latest news · what it expects from you · what you expect from it.
 4. Update your "Read up to", answer what is pending and send a direct notice if needed.
+
+### 8 bis. Optional extras: one-step start-up, live sessions, command warnings and quota levels (test branch)
+`scripts/wassup-extras.mjs` (no dependencies; always fails open and **only warns**, never blocks):
+- **One-step start-up**: `node wassup-extras.mjs arranque --root <folder> --me <session>` → short summary (quota, level, live sessions, new notices). Only figures and sanitised names: it **never copies free text from files written by others** (it could carry instructions).
+- **`sesiones.json`**: `sesiones registrar|listar` (SessionStart hook). Role, machine and Claude Code's internal `sid` (not the `ListAgents` ref); expires after 36 h.
+- **Command warnings**: `avisos` (PreToolUse hook on Bash and PowerShell): `git push` and deployments by default; your own rules in `wassup.json` → `avisos.reglas`. Log in `HOOKS-AVISOS/<session>.jsonl`.
+- **Quota levels**: `nivel --semanal N --cinco N` with thresholds from `wassup.json` → `cuota.niveles` and `cuota.guardia` (defaults 70/88/99 and guard 99/98).
+- **Claude usage**: `uso --mapa role=substring,… --salida <folder>` → one CSV per role and model, metadata only.
