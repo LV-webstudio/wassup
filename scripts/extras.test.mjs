@@ -121,3 +121,14 @@ test('X8 · 6.1b arreglos: cuota ilegible = DESCONOCIDO, mismo rol en dos máqui
     assert.match(avisarHook({ tool_name: 'Bash', tool_input: { command: c } }, { root }).salida || '', /AVISO/, c);
   }
 });
+
+test('X9 · 6.1b residual: semanal_pct de tipo raro no pasa por VERDE y 5 h ilegible se avisa', () => {
+  for (const v of ['""', '[]', 'true', 'null', '{}']) {
+    const root = tmp();
+    fs.writeFileSync(path.join(root, 'cuota.json'), `{"semanal_pct": ${v}, "cinco_horas_pct": 3}`);
+    assert.match(resumenArranque({ root, me: 'x' }), /cuota: no legible/, v);
+  }
+  const root = tmp();
+  fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": 10, "cinco_horas_pct": ""}');
+  assert.match(resumenArranque({ root, me: 'x' }), /5 h ILEGIBLE \(la guardia de 5 h NO está activa\)/);
+});

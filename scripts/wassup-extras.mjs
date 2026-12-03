@@ -153,10 +153,12 @@ export function resumenArranque({ root, me = 'desconocido', now = new Date() }) 
   let cuota = 'cuota: no legible';
   try {
     const c = JSON.parse(fs.readFileSync(path.join(root, 'cuota.json'), 'utf8'));
-    const sem = Number(c.semanal_pct ?? c.semanal), cin = Number(c.cinco_horas_pct ?? c.cinco_horas);
+    // Solo números (o texto numérico no vacío): Number('') = 0, Number([]) = 0 y Number(true) = 1 darían un VERDE falso.
+    const num = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
+    const sem = num(c.semanal_pct ?? c.semanal), cin = num(c.cinco_horas_pct ?? c.cinco_horas);
     const r = nivelCuota({ semanal: sem, cincoH: cin, ritmo: c.ritmo ?? null }, leerConfig(root));
     cuota = r.nivel === 'DESCONOCIDO' ? 'cuota: no legible (cuota.json sin cifras válidas; no la des por buena y pide que la refresquen)'
-      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : '?'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
+      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
   } catch { /* sin dato */ }
   const vivas = listarSesiones(root).map((s) => `${String(s.rol).replace(/[^\w-]/g, '')} (sid ${String(s.sid).replace(/[^\w]/g, '')}) ${String(s.maquina).replace(/[^\w .-]/g, '')}`);
   let avisos = '';
