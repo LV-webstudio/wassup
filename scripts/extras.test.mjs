@@ -144,3 +144,19 @@ test('X10 · 6.1b: cuota fuera de 0-100 es dato roto (no VERDE)', () => {
   assert.match(resumenArranque({ root, me: 'x' }), /5 h ILEGIBLE/);
   assert.equal(nivelCuota({ semanal: 0 }).nivel, 'VERDE'); assert.equal(nivelCuota({ semanal: 100 }).nivel, 'NEGRO');
 });
+
+test('X11 · 6.1b BAJA-1: cuota de 100 a 110 = tope (100), no DESCONOCIDO; -5 y 150 siguen rotos', () => {
+  for (const v of [100.4, 101]) {
+    assert.deepEqual(nivelCuota({ semanal: v }), { nivel: 'NEGRO', guardia: true }, `semanal ${v}`);
+    assert.equal(nivelCuota({ semanal: 10, cincoH: v }).guardia, true, `5 h ${v}`);
+  }
+  for (const v of [-5, 150]) {
+    assert.equal(nivelCuota({ semanal: v }).nivel, 'DESCONOCIDO', `semanal ${v}`);
+    assert.equal(nivelCuota({ semanal: 10, cincoH: v }).guardia, false, `5 h ${v}`);
+  }
+  const root = tmp();
+  fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": 100.4, "cinco_horas_pct": 101}');
+  assert.match(resumenArranque({ root, me: 'x' }), /cuota semanal 100% · 5 h 100% · nivel NEGRO · GUARDIA/);
+  fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": 150, "cinco_horas_pct": 3}');
+  assert.match(resumenArranque({ root, me: 'x' }), /cuota: no legible/);
+});

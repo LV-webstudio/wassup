@@ -91,13 +91,19 @@ export function avisarHook(evento, { root, me = 'desconocido', now = new Date() 
 // ---------- 3) niveles de cuota y guardia ----------
 export const NIVELES_POR_DEFECTO = { ambar: 70, rojo: 88, negro: 99, ritmoAmbar: 1.0, ritmoRojo: 1.3 };
 export const GUARDIA_POR_DEFECTO = { semanal: 99, cincoH: 98 };
+// Cuota en %: <0, >110 o no numérica = dato roto (NaN); de 100 a 110 (redondeo o pasarse del tope) = 100.
+export const CUOTA_ABSURDA_POR_ENCIMA = 110;
+export function normalizarPct(v) {
+  if (!Number.isFinite(v) || v < 0 || v > CUOTA_ABSURDA_POR_ENCIMA) return NaN;
+  return Math.min(v, 100);
+}
 export function nivelCuota({ semanal, cincoH = 0, ritmo = null }, cfg = {}) {
+  semanal = normalizarPct(semanal); cincoH = normalizarPct(cincoH);
   const n = { ...NIVELES_POR_DEFECTO, ...(cfg?.cuota?.niveles || {}) };
   const g = { ...GUARDIA_POR_DEFECTO, ...(cfg?.cuota?.guardia || {}) };
   // Cuota ilegible (NaN, texto…): ni VERDE ni guardia silenciosos; el llamador decide (arranque lo dice en claro).
-  if (!Number.isFinite(semanal) || semanal < 0 || semanal > 100) return { nivel: 'DESCONOCIDO', guardia: false }; // fuera de 0-100 = dato roto
-  const cincoOk = Number.isFinite(cincoH) && cincoH >= 0 && cincoH <= 100;
-  const guardia = semanal >= g.semanal || (cincoOk && cincoH >= g.cincoH);
+  if (!Number.isFinite(semanal)) return { nivel: 'DESCONOCIDO', guardia: false }; // dato roto (ver normalizarPct)
+  const guardia = semanal >= g.semanal || (Number.isFinite(cincoH) && cincoH >= g.cincoH);
   let nivel = 'VERDE';
   if (semanal >= n.negro) nivel = 'NEGRO';
   else if (semanal >= n.rojo || (ritmo != null && ritmo > n.ritmoRojo)) nivel = 'ROJO';
@@ -156,10 +162,10 @@ export function resumenArranque({ root, me = 'desconocido', now = new Date() }) 
     const c = JSON.parse(fs.readFileSync(path.join(root, 'cuota.json'), 'utf8'));
     // Solo números (o texto numérico no vacío): Number('') = 0, Number([]) = 0 y Number(true) = 1 darían un VERDE falso.
     const num = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
-    const sem = num(c.semanal_pct ?? c.semanal), cin = num(c.cinco_horas_pct ?? c.cinco_horas);
+    const sem = normalizarPct(num(c.semanal_pct ?? c.semanal)), cin = normalizarPct(num(c.cinco_horas_pct ?? c.cinco_horas));
     const r = nivelCuota({ semanal: sem, cincoH: cin, ritmo: c.ritmo ?? null }, leerConfig(root));
     cuota = r.nivel === 'DESCONOCIDO' ? 'cuota: no legible (cuota.json sin cifras válidas; no la des por buena y pide que la refresquen)'
-      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) && cin >= 0 && cin <= 100 ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
+      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
   } catch { /* sin dato */ }
   const vivas = listarSesiones(root).map((s) => `${String(s.rol).replace(/[^\w-]/g, '')} (sid ${String(s.sid).replace(/[^\w]/g, '')}) ${String(s.maquina).replace(/[^\w .-]/g, '')}`);
   let avisos = '';
