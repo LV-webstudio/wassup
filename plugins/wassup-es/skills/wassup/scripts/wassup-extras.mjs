@@ -19,11 +19,12 @@ export function leerConfig(root) {
 }
 const atomico = (f, txt) => { const t = `${f}.${process.pid}.tmp`; fs.writeFileSync(t, txt); fs.renameSync(t, f); };
 
-/** Cerrojo por mkdir; si en ~1 s no se consigue, sigue sin él (falla abierto). */
+/** Cerrojo por mkdir; si en ~3 s no se consigue, sigue sin él (falla abierto: con `atomico` el JSON no se corrompe, pero
+ *  en una carrera extrema podría perderse un registro de sesión; se acepta a cambio de no bloquear nunca un arranque). */
 export function conCerrojo(dir, nombre, fn) {
   const c = path.join(dir, `${nombre}.lock`);
   let ok = false;
-  for (let i = 0; i < 10 && !ok; i++) {
+  for (let i = 0; i < 30 && !ok; i++) {
     try { fs.mkdirSync(c); ok = true; } catch {
       try { if (Date.now() - fs.statSync(c).mtimeMs > 5000) fs.rmdirSync(c); } catch { /* otro lo tiene */ }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
@@ -42,7 +43,8 @@ export function registrarSesion({ root, sesion, maquina, sid = '', now = new Dat
     let d = {};
     try { d = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { /* nuevo */ }
     d.sesiones = d.sesiones || {};
-    d.sesiones[rol] = { rol, maquina: String(maquina || os.hostname()).slice(0, 40), sid: String(sid).slice(0, 6), inicio: now.toISOString() };
+    const maq = String(maquina || os.hostname()).slice(0, 40);
+    d.sesiones[`${rol}@${maq.replace(/[^\w.-]/g, '_')}`] = { rol, maquina: maq, sid: String(sid).slice(0, 6), inicio: now.toISOString() };
     for (const [k, v] of Object.entries(d.sesiones)) if (now - Date.parse(v.inicio || 0) > CADUCA_H * 36e5) delete d.sesiones[k];
     d.actualizado = now.toISOString();
     atomico(f, JSON.stringify(d, null, 1));
@@ -55,7 +57,7 @@ export function listarSesiones(root) {
 
 // ---------- 2) hook de avisos (Bash y PowerShell), solo avisa ----------
 export const REGLAS_POR_DEFECTO = [
-  { id: 'git-push', re: String.raw`(^|[;&|(\s'"])git(\s+(-C|-c|--git-dir|--work-tree|--exec-path)(\s+|=)\S+|\s+--[\w-]+)*\s+push([\s;&|)'"]|$)`, aviso: 'git push: solo con el visto bueno del usuario en esta ventana.' },
+  { id: 'git-push', re: String.raw`(^|[;&|(\s'"])git(\s+(-C|-c|--git-dir|--work-tree|--exec-path)(\s+|=)(\"[^\"]*\"|'[^']*'|\S+)|\s+--[\w-]+)*\s+push([\s;&|)'"]|$)`, aviso: 'git push: solo con el visto bueno del usuario en esta ventana.' },
   { id: 'desplegar', re: String.raw`\bgcloud\b[^|;&\n]*\b(run (deploy|services update)|update-traffic)\b|\bfirebase(-tools)?\b[^|;&\n]*\bdeploy\b|\bcdk deploy\b|\bterraform apply\b|\bkubectl (apply|delete)\b`, aviso: 'Despliegue o cambio en producción: necesita el visto bueno del usuario.' },
 ];
 export function enmascarar(s) {
@@ -92,7 +94,9 @@ export const GUARDIA_POR_DEFECTO = { semanal: 99, cincoH: 98 };
 export function nivelCuota({ semanal, cincoH = 0, ritmo = null }, cfg = {}) {
   const n = { ...NIVELES_POR_DEFECTO, ...(cfg?.cuota?.niveles || {}) };
   const g = { ...GUARDIA_POR_DEFECTO, ...(cfg?.cuota?.guardia || {}) };
-  const guardia = semanal >= g.semanal || cincoH >= g.cincoH;
+  // Cuota ilegible (NaN, texto…): ni VERDE ni guardia silenciosos; el llamador decide (arranque lo dice en claro).
+  if (!Number.isFinite(semanal)) return { nivel: 'DESCONOCIDO', guardia: false };
+  const guardia = semanal >= g.semanal || (Number.isFinite(cincoH) && cincoH >= g.cincoH);
   let nivel = 'VERDE';
   if (semanal >= n.negro) nivel = 'NEGRO';
   else if (semanal >= n.rojo || (ritmo != null && ritmo > n.ritmoRojo)) nivel = 'ROJO';
@@ -151,7 +155,8 @@ export function resumenArranque({ root, me = 'desconocido', now = new Date() }) 
     const c = JSON.parse(fs.readFileSync(path.join(root, 'cuota.json'), 'utf8'));
     const sem = Number(c.semanal_pct ?? c.semanal), cin = Number(c.cinco_horas_pct ?? c.cinco_horas);
     const r = nivelCuota({ semanal: sem, cincoH: cin, ritmo: c.ritmo ?? null }, leerConfig(root));
-    cuota = `cuota semanal ${Math.round(sem)}% · 5 h ${Math.round(cin)}% · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
+    cuota = r.nivel === 'DESCONOCIDO' ? 'cuota: no legible (cuota.json sin cifras válidas; no la des por buena y pide que la refresquen)'
+      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : '?'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
   } catch { /* sin dato */ }
   const vivas = listarSesiones(root).map((s) => `${String(s.rol).replace(/[^\w-]/g, '')} (sid ${String(s.sid).replace(/[^\w]/g, '')}) ${String(s.maquina).replace(/[^\w .-]/g, '')}`);
   let avisos = '';
