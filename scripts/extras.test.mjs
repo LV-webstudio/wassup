@@ -132,3 +132,15 @@ test('X9 · 6.1b residual: semanal_pct de tipo raro no pasa por VERDE y 5 h ileg
   fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": 10, "cinco_horas_pct": ""}');
   assert.match(resumenArranque({ root, me: 'x' }), /5 h ILEGIBLE \(la guardia de 5 h NO está activa\)/);
 });
+
+test('X10 · 6.1b: cuota fuera de 0-100 es dato roto (no VERDE)', () => {
+  assert.equal(nivelCuota({ semanal: -5 }).nivel, 'DESCONOCIDO');
+  assert.equal(nivelCuota({ semanal: 150 }).nivel, 'DESCONOCIDO');
+  assert.equal(nivelCuota({ semanal: 10, cincoH: 150 }).guardia, false); // 5 h rota no activa la guardia
+  const root = tmp();
+  fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": -5, "cinco_horas_pct": 3}');
+  assert.match(resumenArranque({ root, me: 'x' }), /cuota: no legible/);
+  fs.writeFileSync(path.join(root, 'cuota.json'), '{"semanal_pct": 10, "cinco_horas_pct": 400}');
+  assert.match(resumenArranque({ root, me: 'x' }), /5 h ILEGIBLE/);
+  assert.equal(nivelCuota({ semanal: 0 }).nivel, 'VERDE'); assert.equal(nivelCuota({ semanal: 100 }).nivel, 'NEGRO');
+});

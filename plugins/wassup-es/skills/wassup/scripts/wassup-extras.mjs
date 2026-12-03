@@ -95,8 +95,9 @@ export function nivelCuota({ semanal, cincoH = 0, ritmo = null }, cfg = {}) {
   const n = { ...NIVELES_POR_DEFECTO, ...(cfg?.cuota?.niveles || {}) };
   const g = { ...GUARDIA_POR_DEFECTO, ...(cfg?.cuota?.guardia || {}) };
   // Cuota ilegible (NaN, texto…): ni VERDE ni guardia silenciosos; el llamador decide (arranque lo dice en claro).
-  if (!Number.isFinite(semanal)) return { nivel: 'DESCONOCIDO', guardia: false };
-  const guardia = semanal >= g.semanal || (Number.isFinite(cincoH) && cincoH >= g.cincoH);
+  if (!Number.isFinite(semanal) || semanal < 0 || semanal > 100) return { nivel: 'DESCONOCIDO', guardia: false }; // fuera de 0-100 = dato roto
+  const cincoOk = Number.isFinite(cincoH) && cincoH >= 0 && cincoH <= 100;
+  const guardia = semanal >= g.semanal || (cincoOk && cincoH >= g.cincoH);
   let nivel = 'VERDE';
   if (semanal >= n.negro) nivel = 'NEGRO';
   else if (semanal >= n.rojo || (ritmo != null && ritmo > n.ritmoRojo)) nivel = 'ROJO';
@@ -158,7 +159,7 @@ export function resumenArranque({ root, me = 'desconocido', now = new Date() }) 
     const sem = num(c.semanal_pct ?? c.semanal), cin = num(c.cinco_horas_pct ?? c.cinco_horas);
     const r = nivelCuota({ semanal: sem, cincoH: cin, ritmo: c.ritmo ?? null }, leerConfig(root));
     cuota = r.nivel === 'DESCONOCIDO' ? 'cuota: no legible (cuota.json sin cifras válidas; no la des por buena y pide que la refresquen)'
-      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
+      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) && cin >= 0 && cin <= 100 ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
   } catch { /* sin dato */ }
   const vivas = listarSesiones(root).map((s) => `${String(s.rol).replace(/[^\w-]/g, '')} (sid ${String(s.sid).replace(/[^\w]/g, '')}) ${String(s.maquina).replace(/[^\w .-]/g, '')}`);
   let avisos = '';
