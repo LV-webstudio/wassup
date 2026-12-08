@@ -1,15 +1,17 @@
 #!/usr/bin/env node
-// Wassup · extras de «SHANIA V2» (6.1b, rama local; sin red, sin dependencias, todo falla ABIERTO).
+// Wassup · extras opcionales (sin red, sin dependencias; los hooks solo avisan y nunca bloquean).
 //   sesiones  registrar|listar   → <root>/sesiones.json: quién está vivo (rol, máquina, sid interno), escritura atómica con cerrojo.
 //   avisos    (hook PreToolUse)  → avisa de órdenes sensibles en Bash/PowerShell (push, despliegue…). NUNCA bloquea (modo «avisa»).
-//   nivel     --semanal N --cinco N [--ritmo R]  → nivel de cuota con umbrales de wassup.json (cuota.niveles) y guardia (cuota.guardia).
+//   nivel     --semanal N --cinco N [--ritmo R]  → nivel de cuota (el de la barra de estado) y guardia (el criterio de la puerta de cuota).
 //   uso       --maquina M --mapa rol=subcadena,… --salida DIR  → CSV de uso por rol y modelo (solo metadatos).
 //   arranque  --me <rol>         → resumen corto de arranque (cuota, sesiones vivas, avisos): sin texto libre de ficheros ajenos.
-// Cifras: NINGUNA fija aquí salvo los valores por defecto; se cambian en wassup.json.
+// Cuota: umbrales de cuota.mjs; tope de la guardia en wassup.json → cuota.puerta; fichero en cuota.fichero.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { nivel as nivelBarra } from './cuota.mjs';
+import { ficheroCuota, normalizarCuota, puertaCuota } from './wassup.mjs';
 
 const CADUCA_H = 36;
 const pad = (n) => String(n).padStart(2, '0');
@@ -88,27 +90,23 @@ export function avisarHook(evento, { root, me = 'desconocido', now = new Date() 
   } catch { return { code: 0 }; }
 }
 
-// ---------- 3) niveles de cuota y guardia ----------
-export const NIVELES_POR_DEFECTO = { ambar: 70, rojo: 88, negro: 99, ritmoAmbar: 1.0, ritmoRojo: 1.3 };
-export const GUARDIA_POR_DEFECTO = { semanal: 99, cincoH: 98 };
+// ---------- 3) nivel de cuota y guardia ----------
+// El nivel es el de la barra de estado (cuota.mjs) y la guardia es la puerta de cuota (wassup.mjs): un solo criterio.
+// Tope de la guardia: wassup.json → cuota.puerta; por defecto, el % en el que la barra pasa a NEGRO.
+export const TOPE_POR_DEFECTO = 97;
 // Cuota en %: <0, >110 o no numérica = dato roto (NaN); de 100 a 110 (redondeo o pasarse del tope) = 100.
 export const CUOTA_ABSURDA_POR_ENCIMA = 110;
 export function normalizarPct(v) {
   if (!Number.isFinite(v) || v < 0 || v > CUOTA_ABSURDA_POR_ENCIMA) return NaN;
   return Math.min(v, 100);
 }
-export function nivelCuota({ semanal, cincoH = 0, ritmo = null }, cfg = {}) {
-  semanal = normalizarPct(semanal); cincoH = normalizarPct(cincoH);
-  const n = { ...NIVELES_POR_DEFECTO, ...(cfg?.cuota?.niveles || {}) };
-  const g = { ...GUARDIA_POR_DEFECTO, ...(cfg?.cuota?.guardia || {}) };
-  // Cuota ilegible (NaN, texto…): ni VERDE ni guardia silenciosos; el llamador decide (arranque lo dice en claro).
-  if (!Number.isFinite(semanal)) return { nivel: 'DESCONOCIDO', guardia: false }; // dato roto (ver normalizarPct)
-  const guardia = semanal >= g.semanal || (Number.isFinite(cincoH) && cincoH >= g.cincoH);
-  let nivel = 'VERDE';
-  if (semanal >= n.negro) nivel = 'NEGRO';
-  else if (semanal >= n.rojo || (ritmo != null && ritmo > n.ritmoRojo)) nivel = 'ROJO';
-  else if (semanal >= n.ambar || (ritmo != null && ritmo > n.ritmoAmbar)) nivel = 'ÁMBAR';
-  return { nivel, guardia };
+const tope = (cfg) => { const t = Number(cfg?.cuota?.puerta); return t > 0 && t <= 100 ? t : TOPE_POR_DEFECTO; };
+/** Dato roto = DESCONOCIDO y guardia puesta (como la puerta sin dato: se para). */
+export function nivelCuota({ semanal, cincoH = 0, ritmo = null }, cfg = {}, ms = Date.now(), now = new Date()) {
+  const s = normalizarPct(semanal), c = normalizarPct(cincoH);
+  if (!Number.isFinite(s) || !Number.isFinite(c)) return { nivel: 'DESCONOCIDO', guardia: true };
+  const puerta = puertaCuota({ registro: { semanal_pct: s, cinco_horas_pct: c, actualizado: Number.isFinite(ms) ? new Date(ms).toISOString() : undefined }, tope: tope(cfg), now });
+  return { nivel: nivelBarra({ semanal: s, cincoH: c, ritmo: typeof ritmo === 'number' ? ritmo : null }), guardia: !puerta.sigue, ...(puerta.sigue ? {} : { motivo: puerta.es }) };
 }
 
 // ---------- 4) uso de Claude por rol y modelo (solo metadatos) ----------
@@ -157,15 +155,20 @@ export function escribirUsoCsv({ filas, maquina, salida }) {
 // ---------- 5) arranque de un paso ----------
 /** Resumen corto: SOLO cifras y nombres saneados; nunca texto libre de ficheros ajenos (inyección de instrucciones). */
 export function resumenArranque({ root, me = 'desconocido', now = new Date() }) {
-  let cuota = 'cuota: no legible';
+  const roto = 'cuota: no legible (sin cifras válidas; no la des por buena y pide que la refresquen) · GUARDIA: parar lo nuevo';
+  let cuota = roto;
   try {
-    const c = JSON.parse(fs.readFileSync(path.join(root, 'cuota.json'), 'utf8'));
-    // Solo números (o texto numérico no vacío): Number('') = 0, Number([]) = 0 y Number(true) = 1 darían un VERDE falso.
-    const num = (v) => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN);
-    const sem = normalizarPct(num(c.semanal_pct ?? c.semanal)), cin = normalizarPct(num(c.cinco_horas_pct ?? c.cinco_horas));
-    const r = nivelCuota({ semanal: sem, cincoH: cin, ritmo: c.ritmo ?? null }, leerConfig(root));
-    cuota = r.nivel === 'DESCONOCIDO' ? 'cuota: no legible (cuota.json sin cifras válidas; no la des por buena y pide que la refresquen)'
-      : `cuota semanal ${Math.round(sem)}% · 5 h ${Number.isFinite(cin) ? `${Math.round(cin)}%` : 'ILEGIBLE (la guardia de 5 h NO está activa)'} · nivel ${r.nivel}${r.guardia ? ' · GUARDIA: parar lo nuevo' : ''}`;
+    const cfg = leerConfig(root);
+    const c = JSON.parse(fs.readFileSync(ficheroCuota(root, cfg), 'utf8').replace(/^\uFEFF/, ''));
+    const q = normalizarCuota(c);
+    // Un dato de 5 h que no es un número no se da por 0: se dice que no se está vigilando.
+    const hayCinco = typeof (c?.cinco_horas_pct ?? c?.cinco_horas) === 'number';
+    if (q) {
+      const r = nivelCuota({ semanal: q.semanal_pct, cincoH: q.cinco_horas_pct, ritmo: c.ritmo }, cfg, q.ms, now);
+      if (r.nivel !== 'DESCONOCIDO') {
+        cuota = `cuota semanal ${Math.round(normalizarPct(q.semanal_pct))}% · 5 h ${hayCinco ? `${Math.round(normalizarPct(q.cinco_horas_pct))}%` : 'ILEGIBLE (no se vigila)'} · nivel ${r.nivel}${r.guardia ? ` · GUARDIA: parar lo nuevo (${r.motivo})` : ''}`;
+      }
+    }
   } catch { /* sin dato */ }
   const vivas = listarSesiones(root).map((s) => `${String(s.rol).replace(/[^\w-]/g, '')} (sid ${String(s.sid).replace(/[^\w]/g, '')}) ${String(s.maquina).replace(/[^\w .-]/g, '')}`);
   let avisos = '';

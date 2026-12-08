@@ -513,10 +513,10 @@ Teclas: T alterna la tabla, R el modo red, F los fps.
 3. Resumir en una tabla corta: sesión · última noticia · qué espera de ti · qué esperas tú.
 4. Actualizar tu «Leído hasta», contestar lo pendiente y avisar por el directo si toca.
 
-### 8 bis. Extras opcionales: arranque de un paso, sesiones vivas, avisos de órdenes y niveles de cuota (rama de pruebas)
+### 8 bis. Extras opcionales: arranque de un paso, sesiones vivas, avisos de órdenes y niveles de cuota
 `scripts/wassup-extras.mjs` (sin dependencias; todo falla abierto y **solo avisa**, nunca bloquea):
 - **Arranque de un paso**: `node wassup-extras.mjs arranque --root <carpeta> --me <sesión>` → resumen corto (cuota, nivel, sesiones vivas, avisos nuevos). Solo cifras y nombres saneados: **nunca copia texto libre de ficheros ajenos** (podría traer instrucciones).
 - **`sesiones.json`**: `sesiones registrar|listar` (hook SessionStart). Rol, máquina y `sid` interno de Claude Code (no es el ref de `ListAgents`); caduca a las 36 h.
 - **Avisos de órdenes**: `avisos` (hook PreToolUse en Bash y PowerShell): `git push` y despliegues por defecto; reglas propias en `wassup.json` → `avisos.reglas`. Registro en `HOOKS-AVISOS/<sesión>.jsonl`.
-- **Niveles de cuota**: `nivel --semanal N --cinco N` con umbrales de `wassup.json` → `cuota.niveles` y `cuota.guardia` (por defecto 70/88/99 y guardia 99/98).
+- **Niveles de cuota**: `nivel --semanal N --cinco N` con los mismos umbrales que la barra de estado; la guardia es la puerta de cuota, con el tope de `wassup.json` → `cuota.puerta` (97 por defecto). Lee el fichero de `cuota.fichero`; un dato viejo o roto pone la guardia.
 - **Uso de Claude**: `uso --mapa rol=subcadena,… --salida <carpeta>` → un CSV por rol y modelo, solo metadatos.

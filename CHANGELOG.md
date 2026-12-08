@@ -4,6 +4,12 @@ Wassup comes in two editions. The **Basic** edition (MIT, this repository) is `s
 **Full** edition (by Shania Webstudio, not open source) adds `scripts/wassup-completa.mjs` next to it; the core loads it through
 its extension point when it is there. Items marked *(Full)* are only in the Full edition.
 
+## 0.19.0 · 2026-12-08
+- **Optional extras** (`scripts/wassup-extras.mjs`, both plugins): one-step start-up summary, live sessions
+  (`sesiones.json`), warnings for sensitive commands (they only warn) and Claude usage per role and model.
+- The quota level in the extras is the status line's and the guard is the quota gate (`cuota.puerta`, default 97);
+  `cuota.fichero` is honoured and stale or broken data sets the guard.
+
 ## 0.18.0 · 2026-11-23
 - **Self-hand-over rule** (order of the person in charge, 23-11-2026), in the SKILL (en §5 septies, es §5 octies):
   (a) every session has its self-hand-over scheduled on its machine (launchd · `systemd --user` · Task Scheduler) and

@@ -44,8 +44,8 @@ const PROCS = [
   { pid: 700, ppid: 200, tty: '??', args: '/usr/local/bin/node /usr/local/lib/node_modules/npm/bin/npm run lote' },
 ];
 
-test('0.18 · la versión es 0.18.0', () => {
-  assert.equal(VERSION, '0.18.0');
+test('0.18 · la versión es 0.19.0', () => {
+  assert.equal(VERSION, '0.19.0');
 });
 
 test('0.18 · autorrelevo: se apunta en SU fichero, «falta» / «sin probar» / «ok», y probar otra tarea lo deja sin probar', () => {

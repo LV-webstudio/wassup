@@ -22,7 +22,7 @@ It came out of a real project: a PC with 8 GB of RAM writing code, and a Mac run
 test suite the PC could not fit in memory.
 
 ## Status
-Version 0.18.0 · packaged as a Claude Code plugin · field-tested with **five sessions on four machines**
+Version 0.19.0 · packaged as a Claude Code plugin · field-tested with **five sessions on four machines**
 (Windows 11, macOS 13 and Ubuntu) · automated test suite with `node --test`.
 
 ## Install

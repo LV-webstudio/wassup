@@ -75,7 +75,7 @@ const TEXT = {
 const ALL = new Set(['all', 'todas', 'todos', '*']);
 const NOTHING = /^\s*(?:nada|ninguna?|nothing|none|n\/a|—|-)(?=[\s.,;:]|$)/i;
 const NAME = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-export const VERSION = '0.18.0';
+export const VERSION = '0.19.0';
 
 /**
  * Error para quien usa wassup: en español y en inglés. `message` va en inglés (lo que miran las pruebas);

@@ -21,7 +21,7 @@ Salió de un proyecto real: un PC con 8 GB de memoria programando y un Mac pasan
 pruebas de extremo a extremo que en el PC no cabía.
 
 ## Estado
-Versión 0.18.0 · empaquetada como plugin de Claude Code · probada en campo con **cinco sesiones en cuatro
+Versión 0.19.0 · empaquetada como plugin de Claude Code · probada en campo con **cinco sesiones en cuatro
 equipos** (Windows 11, macOS 13 y Ubuntu) · batería de pruebas automáticas con `node --test`.
 
 ## Instalación
